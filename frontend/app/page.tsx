@@ -220,7 +220,7 @@ export default function Home() {
                       onClick={handleTryAsGuest}
                       className="w-full border-[#8302AE] text-[#8302AE] hover:bg-[#8302AE] hover:text-white"
                     >
-                      {isGuest ? "Continue as guest" : "Try as guest"}
+                      Continue as guest
                     </Button>
                     <p className="mt-2 text-xs text-gray-500 leading-snug">
                       {isGuest

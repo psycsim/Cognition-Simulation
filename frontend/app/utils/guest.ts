@@ -1,5 +1,5 @@
 /**
- * Guest mode ("Try as guest"): use the app without an account.
+ * Guest mode ("Continue as guest"): use the app without an account.
  *
  * Everything a guest creates lives only in this tab's sessionStorage under
  * `guest:*` keys. It survives reloads (including hard refreshes) and is gone

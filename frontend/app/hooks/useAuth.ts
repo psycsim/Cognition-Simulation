@@ -164,7 +164,7 @@ export function useAuth(): UseAuthReturn {
       }
     );
 
-    // Guest mode started/ended in this tab (e.g. "Try as guest", "End guest session").
+    // Guest mode started/ended in this tab (e.g. "Continue as guest", "End guest session").
     const onGuestChange = async () => {
       if (!isMounted) return;
       const guest = guestUser();
