@@ -1,5 +1,6 @@
 import type { User } from '@supabase/supabase-js'
 import { supabase } from './supabase'
+import { leaveGuestMode } from './guest'
 
 /**
  * Shared post-sign-in bookkeeping for every auth method (Google One Tap,
@@ -7,6 +8,8 @@ import { supabase } from './supabase'
  * user_emails row exists (which is how new users receive free credits).
  */
 export async function completeLogin(user: User): Promise<void> {
+  // Signing in ends guest mode; any guest work is offered for import afterwards.
+  leaveGuestMode()
   localStorage.setItem('supabaseUser', JSON.stringify(user))
 
   try {

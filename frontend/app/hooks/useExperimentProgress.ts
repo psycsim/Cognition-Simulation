@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
 
 export interface ExperimentProgressState {
   progress: number | null;
@@ -75,7 +75,7 @@ export function useExperimentProgress(
 
     // Fetch current state once (in case we're reconnecting to an in-progress run)
     const fetchInitial = async () => {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("progress, status, url, user_id")
         .eq("experiment_id", experimentId)
@@ -88,7 +88,7 @@ export function useExperimentProgress(
     };
     fetchInitial();
 
-    const channel = supabase
+    const channel = db
       .channel(`experiment-${experimentId}-${Date.now()}`)
       .on(
         "postgres_changes",
@@ -111,7 +111,7 @@ export function useExperimentProgress(
       .subscribe();
 
     return () => {
-      supabase.removeChannel(channel);
+      db.removeChannel(channel);
     };
   }, [experimentId, userId, enabled, handlePayload]);
 

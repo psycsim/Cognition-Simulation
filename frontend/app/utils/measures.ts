@@ -7,7 +7,7 @@
  * This is that mapping, once.
  */
 
-import { supabase } from './supabase';
+import { db } from "./db";
 import type { DesiredValue, Measure, MeasureDraft, MeasureItem } from '../types/measure';
 
 /**
@@ -120,7 +120,7 @@ export function describeMeasureError(error: any): string {
  * it in front of whoever was filling the form.
  */
 export async function createMeasure(userId: string, measure: MeasureDraft): Promise<Measure | null> {
-  const { data, error } = await supabase
+  const { data, error } = await db
     .from('measures')
     .insert({ user_id: userId, ...measureColumns(measure) })
     .select()
@@ -136,7 +136,7 @@ export async function createMeasure(userId: string, measure: MeasureDraft): Prom
 
 /** Update a measure in place. Throws with a readable message on failure. */
 export async function updateMeasure(id: string, measure: MeasureDraft): Promise<Measure | null> {
-  const { data, error } = await supabase
+  const { data, error } = await db
     .from('measures')
     .update(measureColumns(measure))
     .eq('id', id)

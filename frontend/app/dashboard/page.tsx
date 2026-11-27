@@ -4,7 +4,8 @@ import React, { useEffect, useState, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { Play, Trash2, Folder, FolderPlus, FileUp } from "lucide-react";
 import { createPortal } from "react-dom";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
+import { startEvaluation } from "../utils/startEvaluation";
 import { flowGraphToSteps } from "../utils/stepGraph";
 import { mapMeasureRow } from "../utils/measures";
 import { useAuth } from "../hooks/useAuth";
@@ -19,6 +20,7 @@ import PDFImportModal, { ParsedStudy } from "../components/PDFImportModal";
 import { toSampleAttributesJson } from "../data/attributeCatalog";
 import CreditsBanner from "../components/CreditsBanner";
 import { useCredits } from "../hooks/useCredits";
+import { userStorage } from "../utils/guest";
 
 interface SimulationHistoryItem {
   created_at: string;
@@ -214,7 +216,7 @@ export default function DashboardHistory() {
   );
 
   const getHistory = async (userId: string) => {
-    const { data, error } = await supabase.from("dashboard").select("created_at, name, url").eq("user_id", userId);
+    const { data, error } = await db.from("dashboard").select("created_at, name, url").eq("user_id", userId);
     if (error) {
       console.error("Error fetching history:", error);
     } else {
@@ -223,7 +225,7 @@ export default function DashboardHistory() {
   };
 
   const getUserData = async (userId: string) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("user_emails")
       .select("user_email, user_id, pic_url")
       .eq("user_id", userId)
@@ -239,7 +241,7 @@ export default function DashboardHistory() {
 
   const getFolders = async (userId: string) => {
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("folders")
         .select("*")
         .eq("user_id", userId)
@@ -255,7 +257,7 @@ export default function DashboardHistory() {
       // Count projects in each folder
       const foldersWithCounts = await Promise.all(
         (data || []).map(async (folder) => {
-          const { count, error: countError } = await supabase
+          const { count, error: countError } = await db
             .from("experiments")
             .select("*", { count: "exact", head: true })
             .eq("folder_id", folder.folder_id)
@@ -311,7 +313,7 @@ export default function DashboardHistory() {
     setIsCreatingFolder(true);
     try {
       const folderId = crypto.randomUUID();
-      const { error } = await supabase
+      const { error } = await db
         .from("folders")
         .insert({
           folder_id: folderId,
@@ -365,8 +367,8 @@ export default function DashboardHistory() {
 
     try {
       const [sampleRowsResult, measureRowsResult] = await Promise.all([
-        supabase.from("samples").select("name").eq("user_id", userId),
-        supabase.from("measures").select("title").eq("user_id", userId),
+        db.from("samples").select("name").eq("user_id", userId),
+        db.from("measures").select("title").eq("user_id", userId),
       ]);
 
       const takenSampleNames = new Set(
@@ -381,7 +383,7 @@ export default function DashboardHistory() {
       const folderName = claimUniqueName(importFolderName || "Imported Studies", takenFolderNames);
       const folderId = crypto.randomUUID();
 
-      const { error: folderError } = await supabase.from("folders").insert({
+      const { error: folderError } = await db.from("folders").insert({
         folder_id: folderId,
         folder_name: folderName,
         user_id: userId,
@@ -404,7 +406,7 @@ export default function DashboardHistory() {
             study.sample.name || `${study.title} Sample`,
             takenSampleNames
           );
-          const { data: sampleRow, error: sampleError } = await supabase
+          const { data: sampleRow, error: sampleError } = await db
             .from("samples")
             .insert({
               name: sampleName,
@@ -428,7 +430,7 @@ export default function DashboardHistory() {
             if (!measure.title.trim()) continue;
 
             const measureTitle = claimUniqueName(measure.title, takenMeasureTitles);
-            const { data: measureRow, error: measureError } = await supabase
+            const { data: measureRow, error: measureError } = await db
               .from("measures")
               .insert({
                 user_id: userId,
@@ -485,7 +487,7 @@ export default function DashboardHistory() {
             },
           };
 
-          const { error: experimentError } = await supabase.from("experiments").insert({
+          const { error: experimentError } = await db.from("experiments").insert({
             experiment_id: crypto.randomUUID(),
             user_id: userId,
             experiment_data: experimentData,
@@ -540,7 +542,7 @@ export default function DashboardHistory() {
     }
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from("folders")
         .update({ folder_name: newFolderRename.trim() })
         .eq("folder_id", folderToRename.id)
@@ -587,7 +589,7 @@ export default function DashboardHistory() {
     setIsDeletingFolder(true);
     try {
       // First, delete all experiments in the folder
-      const { data: experiments, error: fetchError } = await supabase
+      const { data: experiments, error: fetchError } = await db
         .from("experiments")
         .select("experiment_id")
         .eq("folder_id", folderToDelete.id)
@@ -603,7 +605,7 @@ export default function DashboardHistory() {
       // Delete all experiments in the folder
       const experimentIds = experiments ? experiments.map(exp => exp.experiment_id) : [];
       if (experimentIds.length > 0) {
-        const { error: deleteExperimentsError } = await supabase
+        const { error: deleteExperimentsError } = await db
           .from("experiments")
           .delete()
           .in("experiment_id", experimentIds)
@@ -618,7 +620,7 @@ export default function DashboardHistory() {
       }
 
       // Then delete the folder itself
-      const { error: deleteFolderError } = await supabase
+      const { error: deleteFolderError } = await db
         .from("folders")
         .delete()
         .eq("folder_id", folderToDelete.id)
@@ -677,7 +679,7 @@ export default function DashboardHistory() {
       const oldFolderId = project.folder_id || null;
       const updateData: { folder_id: string | null } = { folder_id: folderId };
       
-      const { error: updateError } = await supabase
+      const { error: updateError } = await db
         .from("experiments")
         .update(updateData)
         .eq("experiment_id", projectId)
@@ -754,7 +756,7 @@ export default function DashboardHistory() {
   const getProjects = async (userId: string) => {
     setLoadingProjects(true);
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("*")
         .eq("user_id", userId)
@@ -909,7 +911,7 @@ export default function DashboardHistory() {
       let projectsToSet = formattedProjects;
       if (typeof window !== "undefined") {
         try {
-          const pendingRaw = localStorage.getItem("simulation-pending");
+          const pendingRaw = userStorage().getItem("simulation-pending");
           const pending = pendingRaw ? JSON.parse(pendingRaw) as { taskId: string; title: string; sample_name: string; created_at: string } : null;
           if (pending) {
             const existingIdx = formattedProjects.findIndex((p) => p.experiment_id === pending.taskId);
@@ -918,7 +920,7 @@ export default function DashboardHistory() {
               const existing = formattedProjects[existingIdx];
               if (existing.status === "Running" || existing.status === "Completed" || existing.status === "Failed") {
                 // Backend has already updated the row; safe to clear pending
-                localStorage.removeItem("simulation-pending");
+                userStorage().removeItem("simulation-pending");
               } else {
                 // Row exists but backend hasn't updated it yet (e.g. draft → started race);
                 // force it to "Running" so realtime tracks it
@@ -987,7 +989,7 @@ export default function DashboardHistory() {
     }
 
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("experiment_data")
         .eq("experiment_id", projectToRename.id)
@@ -1004,7 +1006,7 @@ export default function DashboardHistory() {
         title: newName.trim()
       };
 
-      const { error: updateError } = await supabase
+      const { error: updateError } = await db
         .from("experiments")
         .update({ experiment_data: updatedExperimentData })
         .eq("experiment_id", projectToRename.id);
@@ -1050,9 +1052,9 @@ export default function DashboardHistory() {
   const hasCachedWork = (): boolean => {
     if (typeof window === 'undefined') return false;
     const textKeys = ['simulation-title', 'simulation-description', 'simulation-introduction', 'simulation-sample'];
-    if (textKeys.some((k) => (localStorage.getItem(k) ?? '').trim().length > 0)) return true;
+    if (textKeys.some((k) => (userStorage().getItem(k) ?? '').trim().length > 0)) return true;
     try {
-      const flow = localStorage.getItem('simulation-flow');
+      const flow = userStorage().getItem('simulation-flow');
       if (flow) {
         const parsed = JSON.parse(flow);
         return (parsed?.nodes?.length ?? 0) > 0;
@@ -1062,7 +1064,7 @@ export default function DashboardHistory() {
   };
 
   const clearSimulationCache = () => {
-    cacheKeys.forEach((k) => localStorage.removeItem(k));
+    cacheKeys.forEach((k) => userStorage().removeItem(k));
   };
 
   const handleNewSimulation = () => {
@@ -1099,17 +1101,17 @@ export default function DashboardHistory() {
     }
     setIsSavingDraft(true);
     try {
-      const title = localStorage.getItem('simulation-title') || '';
-      const description = localStorage.getItem('simulation-description') || '';
-      const studyIntroduction = localStorage.getItem('simulation-introduction') || '';
-      const model = localStorage.getItem('simulation-model') || 'gemini';
-      const sampleSizeStr = localStorage.getItem('simulation-sample-size') || '10';
+      const title = userStorage().getItem('simulation-title') || '';
+      const description = userStorage().getItem('simulation-description') || '';
+      const studyIntroduction = userStorage().getItem('simulation-introduction') || '';
+      const model = userStorage().getItem('simulation-model') || 'gemini';
+      const sampleSizeStr = userStorage().getItem('simulation-sample-size') || '10';
       const sampleSize = Math.min(50, Math.max(10, parseInt(sampleSizeStr, 10) || 10));
 
       // Convert flow nodes to steps, keeping the branching structure
       let steps: any[] = [];
       try {
-        const flowData = localStorage.getItem('simulation-flow');
+        const flowData = userStorage().getItem('simulation-flow');
         if (flowData) {
           const flow = JSON.parse(flowData);
           steps = flowGraphToSteps(flow?.nodes || [], flow?.edges || []);
@@ -1118,7 +1120,7 @@ export default function DashboardHistory() {
 
       // Resolve a unique title, appending "(copy)" if needed
       const getUniqueDraftTitle = async (base: string): Promise<string> => {
-        const { data } = await supabase
+        const { data } = await db
           .from('experiments')
           .select('experiment_data')
           .eq('user_id', user.user_id);
@@ -1149,7 +1151,7 @@ export default function DashboardHistory() {
         model,
       };
 
-      await supabase.from('experiments').insert({
+      await db.from('experiments').insert({
         experiment_id: crypto.randomUUID(),
         user_id: user.user_id,
         experiment_data: experimentData,
@@ -1173,7 +1175,7 @@ export default function DashboardHistory() {
 
     setReplicateLoadingSamples(true);
     try {
-      const { data: expData, error: expError } = await supabase
+      const { data: expData, error: expError } = await db
         .from("experiments")
         .select("*")
         .eq("experiment_id", projectId)
@@ -1185,7 +1187,7 @@ export default function DashboardHistory() {
         return true;
       }
 
-      const { data: samplesData } = await supabase
+      const { data: samplesData } = await db
         .from("samples")
         .select("*")
         .eq("user_id", user.user_id);
@@ -1247,31 +1249,12 @@ export default function DashboardHistory() {
         };
       }
 
-      // Call backend API to run the experiment immediately
-      const { data: { session } } = await supabase.auth.getSession();
-      const accessToken = session?.access_token;
-      if (!accessToken) throw new Error("No Supabase access token found");
-
+      // Call backend API to run the experiment immediately (guest path in guest mode)
       const uuid = crypto.randomUUID();
-      const prod = process.env.NEXT_PUBLIC_DEV || "production";
-      const apiUrl =
-        prod === "development"
-          ? "http://127.0.0.1:5000/api/evaluate"
-          : "https://cognition-backend-81313456654.us-west1.run.app/api/evaluate";
-
-      const response = await fetch(apiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({ id: uuid, data: experimentDataToRun }),
-      });
-
-      const result = await response.json();
+      const { body: result } = await startEvaluation(uuid, experimentDataToRun);
       if (result.status === "started") {
         const originalFolderId = replicateOriginalData.folder_id ?? null;
-        await supabase
+        await db
           .from("experiments")
           .update({ folder_id: originalFolderId })
           .eq("experiment_id", uuid);
@@ -1303,7 +1286,7 @@ export default function DashboardHistory() {
 
     setIsReplicating(true);
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("*")
         .eq("experiment_id", projectId)
@@ -1332,7 +1315,7 @@ export default function DashboardHistory() {
         ...(typeof expData.simulation_name !== "undefined" ? { simulation_name: copyName } : {}),
       };
 
-      const { error: insertError } = await supabase
+      const { error: insertError } = await db
         .from("experiments")
         .insert({
           experiment_id: newExperimentId,
@@ -1372,7 +1355,7 @@ export default function DashboardHistory() {
 
     setIsReplicating(true);
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("*")
         .eq("experiment_id", projectToRunAgain)
@@ -1386,33 +1369,12 @@ export default function DashboardHistory() {
       }
 
       const experimentData = data.experiment_data;
-      const { data: { session } } = await supabase.auth.getSession();
-      const accessToken = session?.access_token;
-      if (!accessToken) {
-        throw new Error("No Supabase access token found");
-      }
-
       const uuid = crypto.randomUUID();
-      const prod = process.env.NEXT_PUBLIC_DEV || "production";
-      const url =
-        prod === "development"
-          ? "http://127.0.0.1:5000/api/evaluate"
-          : "https://cognition-backend-81313456654.us-west1.run.app/api/evaluate";
-
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({ id: uuid, data: experimentData }),
-      });
-
-      const result = await response.json();
+      const { body: result } = await startEvaluation(uuid, experimentData);
 
       if (result.status === "started") {
         const originalFolderId = data.folder_id ?? null;
-        await supabase
+        await db
           .from("experiments")
           .update({ folder_id: originalFolderId })
           .eq("experiment_id", uuid);
@@ -1452,7 +1414,7 @@ export default function DashboardHistory() {
       const projectName = project?.name || "Simulation";
       
       try {
-        const { error } = await supabase
+        const { error } = await db
           .from("experiments")
           .delete()
           .eq("experiment_id", projectToDelete);
@@ -1504,10 +1466,10 @@ export default function DashboardHistory() {
   // When a simulation was just submitted (pending in localStorage), refetch projects periodically so we replace placeholder with real row once backend has written
   useEffect(() => {
     if (!user || !isAuthenticated || typeof window === "undefined") return;
-    const pendingRaw = localStorage.getItem("simulation-pending");
+    const pendingRaw = userStorage().getItem("simulation-pending");
     if (!pendingRaw) return;
     const interval = setInterval(() => {
-      if (!localStorage.getItem("simulation-pending")) {
+      if (!userStorage().getItem("simulation-pending")) {
         return;
       }
       getProjects(user.user_id);

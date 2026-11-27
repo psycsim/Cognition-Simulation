@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
   User,
   CreditCard,
@@ -157,8 +158,10 @@ const saveBilling = (userId: string, billing: BillingData) => {
 // ----------------------------------------------------------------------------
 
 export default function AccountPage() {
-  const { user, isLoading, isAuthenticated } = useAuth();
-  const { credits, refresh: refreshCredits } = useCredits(isAuthenticated);
+  const { user, isLoading, isAuthenticated, isGuest } = useAuth();
+  // Guests have no account, balance or billing history.
+  const hasAccount = isAuthenticated && !isGuest;
+  const { credits, refresh: refreshCredits } = useCredits(hasAccount);
   const [userData, setUserData] = useState<UserData | null>(null);
   const [activeTab, setActiveTab] = useState<"profile" | "billing">("profile");
   const [isEditing, setIsEditing] = useState(false);
@@ -230,7 +233,7 @@ export default function AccountPage() {
   };
 
   useEffect(() => {
-    if (user && isAuthenticated && !hasLoadedRef.current) {
+    if (user && hasAccount && !hasLoadedRef.current) {
       hasLoadedRef.current = true;
       getUserData(user.user_id);
       loadSimCharges(user.user_id);
@@ -253,7 +256,7 @@ export default function AccountPage() {
       setProfile(merged);
       setDraft(merged);
       setBilling(loadBilling(user.user_id));
-    } else if (!user || !isAuthenticated) {
+    } else if (!user || !hasAccount) {
       hasLoadedRef.current = false;
       setProfile(emptyProfile);
       setDraft(emptyProfile);
@@ -261,7 +264,7 @@ export default function AccountPage() {
       setSimCharges([]);
       setIsEditing(false);
     }
-  }, [user?.user_id, isAuthenticated]);
+  }, [user?.user_id, hasAccount]);
 
   const handleEdit = () => {
     setDraft(profile);
@@ -338,7 +341,7 @@ export default function AccountPage() {
   // server-side (so the credited amount comes from Stripe, not a spoofable URL)
   // before recording it. Query params are stripped so a refresh can't re-credit.
   useEffect(() => {
-    if (!user || !isAuthenticated) return;
+    if (!user || !hasAccount) return;
     const params = new URLSearchParams(window.location.search);
     const status = params.get("status");
     if (params.get("tab") === "billing") setActiveTab("billing");
@@ -370,7 +373,7 @@ export default function AccountPage() {
         setCheckoutError(err instanceof Error ? err.message : "Could not verify payment.");
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.user_id, isAuthenticated]);
+  }, [user?.user_id, hasAccount]);
 
   // Show loading state while checking authentication
   if (isLoading) {
@@ -380,6 +383,29 @@ export default function AccountPage() {
   // If not authenticated, don't render anything (will redirect)
   if (!isAuthenticated) {
     return null;
+  }
+
+  if (isGuest) {
+    return (
+      <AppLayout currentPage="account" headerTitle="" userData={null}>
+        <SubHeader title="Account" description="You're using Psycsim as a guest" />
+        <div className="p-6">
+          <div className="max-w-lg bg-white border border-gray-200 rounded-xl p-6">
+            <h2 className="text-lg font-semibold text-gray-900 mb-2">No account yet</h2>
+            <p className="text-sm text-gray-600 mb-4">
+              Guest work is kept only in this browser tab and isn&apos;t stored on our servers. Sign up to keep your
+              simulations, get free credits, and run larger studies. You can save your guest work to the new account.
+            </p>
+            <Link
+              href="/?signup=1"
+              className="inline-block px-4 py-2 text-sm rounded-lg bg-[#8302AE] text-white hover:bg-[#6a4bc4]"
+            >
+              Sign up or sign in
+            </Link>
+          </div>
+        </div>
+      </AppLayout>
+    );
   }
 
   const values = isEditing ? draft : profile;

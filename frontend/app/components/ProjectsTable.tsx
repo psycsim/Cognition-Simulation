@@ -9,6 +9,7 @@ import ProjectDropdown from "./ui/ProjectDropdown";
 import FolderDropdown from "@/app/components/ui/FolderDropdown";
 import SortableTableHeader from "./ui/SortableTableHeader";
 import SimulationSteps from "./ui/SimulationSteps";
+import { userStorage } from "../utils/guest";
 
 interface Download {
   date: string;
@@ -98,13 +99,13 @@ export default function ProjectsTable({
 }: ProjectsTableProps) {
   const [expandedRows, setExpandedRows] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem('dashboard_expandedRows');
+      const stored = userStorage().getItem('dashboard_expandedRows');
       return stored ? new Set(JSON.parse(stored)) : new Set();
     } catch { return new Set(); }
   });
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem('dashboard_expandedFolders');
+      const stored = userStorage().getItem('dashboard_expandedFolders');
       return stored ? new Set(JSON.parse(stored)) : new Set();
     } catch { return new Set(); }
   });
@@ -176,7 +177,7 @@ export default function ProjectsTable({
     } else {
       newExpandedRows.add(projectId);
     }
-    localStorage.setItem('dashboard_expandedRows', JSON.stringify([...newExpandedRows]));
+    userStorage().setItem('dashboard_expandedRows', JSON.stringify([...newExpandedRows]));
     setExpandedRows(newExpandedRows);
   };
 
@@ -216,7 +217,7 @@ export default function ProjectsTable({
     } else {
       newExpandedFolders.add(folderId);
     }
-    localStorage.setItem('dashboard_expandedFolders', JSON.stringify([...newExpandedFolders]));
+    userStorage().setItem('dashboard_expandedFolders', JSON.stringify([...newExpandedFolders]));
     setExpandedFolders(newExpandedFolders);
   };
 

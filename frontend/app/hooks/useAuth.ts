@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '../utils/supabase';
+import { GUEST_EVENT, endGuestSession, getGuestSession, leaveGuestMode } from '../utils/guest';
 
 interface UserData {
   user_email: string;
@@ -12,17 +13,37 @@ interface UserData {
 interface UseAuthReturn {
   user: UserData | null;
   isLoading: boolean;
+  /** True for signed-in users and for guests (pages are usable by both). */
   isAuthenticated: boolean;
+  /** True in guest mode: no account, data lives only in this tab. */
+  isGuest: boolean;
   signOut: () => Promise<void>;
+}
+
+/** Stand-in user for guest mode; user_id is the per-tab guest id. */
+function guestUser(): UserData | null {
+  const session = getGuestSession();
+  if (!session) return null;
+  return { user_email: '', user_id: session.guestId, pic_url: '', name: 'Guest' };
 }
 
 export function useAuth(): UseAuthReturn {
   const [user, setUser] = useState<UserData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isGuest, setIsGuest] = useState(false);
   const router = useRouter();
 
   const signOut = async () => {
+    // Guests "sign out" by ending the guest session, which erases their work.
+    if (getGuestSession()) {
+      endGuestSession();
+      setUser(null);
+      setIsAuthenticated(false);
+      setIsGuest(false);
+      router.push('/');
+      return;
+    }
     try {
       const { error } = await supabase.auth.signOut();
       if (error) {
@@ -82,6 +103,8 @@ export function useAuth(): UseAuthReturn {
         }
 
         if (session?.user) {
+          // A real account always wins over guest mode.
+          leaveGuestMode();
           const userData: UserData = {
             user_email: session.user.email || '',
             user_id: session.user.id,
@@ -92,10 +115,17 @@ export function useAuth(): UseAuthReturn {
           if (isMounted) {
             setUser(userData);
             setIsAuthenticated(true);
+            setIsGuest(false);
             setIsLoading(false);
           }
         } else {
-          if (!storedUser && isMounted) {
+          const guest = guestUser();
+          if (guest && isMounted) {
+            setUser(guest);
+            setIsAuthenticated(true);
+            setIsGuest(true);
+            setIsLoading(false);
+          } else if (!storedUser && isMounted) {
             setIsLoading(false);
           }
         }
@@ -119,17 +149,47 @@ export function useAuth(): UseAuthReturn {
             pic_url: session.user.identities?.[0]?.identity_data?.avatar_url || session.user.identities?.[0]?.identity_data?.picture || '',
             name: session.user.identities?.[0]?.identity_data?.full_name || session.user.identities?.[0]?.identity_data?.name || session.user.email || ''
           };
+          leaveGuestMode();
           setUser(userData);
           setIsAuthenticated(true);
+          setIsGuest(false);
           setIsLoading(false);
         } else if (event === 'SIGNED_OUT') {
           setUser(null);
           setIsAuthenticated(false);
+          setIsGuest(false);
           setIsLoading(false);
           router.push('/');
         }
       }
     );
+
+    // Guest mode started/ended in this tab (e.g. "Try as guest", "End guest session").
+    const onGuestChange = async () => {
+      if (!isMounted) return;
+      const guest = guestUser();
+      if (guest) {
+        // Keep the same object when nothing changed so pages' [user] effects don't re-run
+        // (this event also fires on every guest data write).
+        setUser((prev) => (prev && prev.user_id === guest.user_id ? prev : guest));
+        setIsAuthenticated(true);
+        setIsGuest(true);
+        setIsLoading(false);
+        return;
+      }
+      setIsGuest((wasGuest) => {
+        if (wasGuest) {
+          // Guest mode ended without a sign-in: fall back to the real session, if any.
+          supabase.auth.getSession().then(({ data: { session } }) => {
+            if (!isMounted || session?.user) return;
+            setUser(null);
+            setIsAuthenticated(false);
+          });
+        }
+        return false;
+      });
+    };
+    window.addEventListener(GUEST_EVENT, onGuestChange);
 
     // Initialize auth
     initializeAuth();
@@ -138,6 +198,7 @@ export function useAuth(): UseAuthReturn {
     return () => {
       isMounted = false;
       subscription.unsubscribe();
+      window.removeEventListener(GUEST_EVENT, onGuestChange);
     };
   }, [router]);
 
@@ -145,6 +206,7 @@ export function useAuth(): UseAuthReturn {
     user,
     isLoading,
     isAuthenticated,
+    isGuest,
     signOut
   };
 } 

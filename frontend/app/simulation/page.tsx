@@ -6,7 +6,9 @@ import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { Save, Download, HelpCircle, Sparkles, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
+import { userStorage } from "../utils/guest";
+import { backendAuthHeaders, startEvaluation } from "../utils/startEvaluation";
 import { analyzeSampleBalance, defaultProportions, solveEdgeFlows, flowGraphToSteps } from "../utils/stepGraph";
 import { useAuth } from "../hooks/useAuth";
 import { useExperimentProgress } from "../hooks/useExperimentProgress";
@@ -77,29 +79,29 @@ function SimulationPageContent() {
   const modifyExperimentId = searchParams.get('modify');
   const isNewSimulation = searchParams.get('new') === 'true';
   const folderIdParam = searchParams.get('folder');
-  const { user, isLoading, isAuthenticated } = useAuth();
+  const { user, isLoading, isAuthenticated, isGuest } = useAuth();
   const { credits, refresh: refreshCredits } = useCredits(isAuthenticated);
   const [userData, setUserData] = useState<UserData | null>(null);
   const [processDescription, setProcessDescription] = useState(() =>
-    readSimulationFromStorage() ? (localStorage.getItem('simulation-description') ?? '') : ''
+    readSimulationFromStorage() ? (userStorage().getItem('simulation-description') ?? '') : ''
   );
   const [processTitle, setProcessTitle] = useState(() =>
-    readSimulationFromStorage() ? (localStorage.getItem('simulation-title') ?? '') : ''
+    readSimulationFromStorage() ? (userStorage().getItem('simulation-title') ?? '') : ''
   );
   const [studyIntroduction, setStudyIntroduction] = useState(() =>
-    readSimulationFromStorage() ? (localStorage.getItem('simulation-introduction') ?? '') : ''
+    readSimulationFromStorage() ? (userStorage().getItem('simulation-introduction') ?? '') : ''
   );
   const [selectedSample, setSelectedSample] = useState(() =>
-    readSimulationFromStorage() ? (localStorage.getItem('simulation-sample') ?? '') : ''
+    readSimulationFromStorage() ? (userStorage().getItem('simulation-sample') ?? '') : ''
   );
   const [selectedModel, setSelectedModel] = useState(() =>
     // There is no localStorage while this renders on the server; the model
     // the user last picked is read back once it reaches the browser.
-    (typeof window === 'undefined' ? null : localStorage.getItem('simulation-model')) ?? 'gemini'
+    (typeof window === 'undefined' ? null : userStorage().getItem('simulation-model')) ?? 'gemini'
   );
   const [sampleSizeInput, setSampleSizeInput] = useState<string>(() => {
     if (!readSimulationFromStorage()) return '10';
-    const saved = localStorage.getItem('simulation-sample-size');
+    const saved = userStorage().getItem('simulation-sample-size');
     if (saved === null) return '10';
     const num = parseInt(saved, 10);
     const clamped = Number.isNaN(num) ? 10 : Math.min(50, Math.max(10, num));
@@ -107,7 +109,7 @@ function SimulationPageContent() {
   });
   const [sampleSize, setSampleSize] = useState<number>(() => {
     if (!readSimulationFromStorage()) return 10;
-    const saved = localStorage.getItem('simulation-sample-size');
+    const saved = userStorage().getItem('simulation-sample-size');
     if (saved === null) return 10;
     const num = parseInt(saved, 10);
     return Number.isNaN(num) ? 10 : Math.min(50, Math.max(10, num));
@@ -150,7 +152,7 @@ function SimulationPageContent() {
   const [simulationHasBeenRun, setSimulationHasBeenRun] = useState(false);
 
   const getUserData = async (userId: string) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("user_emails")
       .select("user_email, user_id, pic_url")
       .eq("user_id", userId)
@@ -166,7 +168,7 @@ function SimulationPageContent() {
   const getMeasures = async (userId: string) => {
     setLoadingMeasures(true);
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("measures")
         .select("*")
         .eq("user_id", userId)
@@ -193,7 +195,7 @@ function SimulationPageContent() {
   const getSamples = async (userId: string) => {
     setLoadingSamples(true);
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("samples")
         .select("*")
         .eq("user_id", userId)
@@ -238,19 +240,8 @@ function SimulationPageContent() {
     setIsGeneratingSteps(true);
     
     try {
-      // Get the user's Supabase access token
-      const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-      
-      if (sessionError) {
-        console.error(`[${requestId}] Error getting session:`, sessionError);
-        throw new Error(`Session error: ${sessionError.message}`);
-      }
-      
-      const accessToken = session?.access_token;
-      if (!accessToken) {
-        console.error(`[${requestId}] No access token found`);
-        throw new Error("No Supabase access token found");
-      }
+      // Signed-in users send their token; guests send none (rate-limited server-side).
+      const authHeaders = await backendAuthHeaders();
 
       // Define backend URL based on environment
       const prod = process.env.NEXT_PUBLIC_DEV || "production";
@@ -264,7 +255,7 @@ function SimulationPageContent() {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${accessToken}`,
+          ...authHeaders,
         },
         body: JSON.stringify({ 
           prompt: processDescription,
@@ -429,7 +420,7 @@ function SimulationPageContent() {
     
     try {
       // Query all experiments for the user and check for matching titles
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("experiment_id, experiment_data")
         .eq("user_id", user.user_id);
@@ -464,7 +455,7 @@ function SimulationPageContent() {
   const handleCopySimulation = async () => {
     if (!user || !modifyExperimentId) return;
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("*")
         .eq("experiment_id", modifyExperimentId)
@@ -478,7 +469,7 @@ function SimulationPageContent() {
         counter++;
         copyName = `${originalTitle} (Copy ${counter})`;
       }
-      const { error: insertError } = await supabase.from("experiments").insert({
+      const { error: insertError } = await db.from("experiments").insert({
         experiment_id: crypto.randomUUID(),
         user_id: user.user_id,
         experiment_data: { ...expData, title: copyName, ...(typeof expData.simulation_name !== "undefined" ? { simulation_name: copyName } : {}) },
@@ -570,7 +561,7 @@ function SimulationPageContent() {
       // If we're modifying an existing experiment, update it; otherwise create a new draft
       if (modifyExperimentId) {
         // Check if the experiment exists and is a draft
-        const { data: existingExperiment } = await supabase
+        const { data: existingExperiment } = await db
           .from("experiments")
           .select("status")
           .eq("experiment_id", modifyExperimentId)
@@ -579,7 +570,7 @@ function SimulationPageContent() {
 
         if (existingExperiment && existingExperiment.status === "Draft") {
           // Update existing draft (experiments table has no updated_at column)
-          const result = await supabase
+          const result = await db
             .from("experiments")
             .update({
               experiment_data: experimentData,
@@ -595,7 +586,7 @@ function SimulationPageContent() {
         } else {
           // Create a new draft (the existing experiment is not a draft)
           const draftId = crypto.randomUUID();
-          const result = await supabase
+          const result = await db
             .from("experiments")
             .insert({
               experiment_id: draftId,
@@ -615,7 +606,7 @@ function SimulationPageContent() {
       } else {
         // Create a new draft
         const draftId = crypto.randomUUID();
-        const result = await supabase
+        const result = await db
           .from("experiments")
           .insert({
             experiment_id: draftId,
@@ -663,13 +654,13 @@ function SimulationPageContent() {
     }
     
     // Clear localStorage
-    localStorage.removeItem('simulation-flow');
-    localStorage.removeItem('simulation-title');
-    localStorage.removeItem('simulation-description');
-    localStorage.removeItem('simulation-introduction');
-    localStorage.removeItem('simulation-sample');
-    localStorage.removeItem('simulation-sample-size');
-    localStorage.removeItem('last-loaded-modify-experiment-id');
+    userStorage().removeItem('simulation-flow');
+    userStorage().removeItem('simulation-title');
+    userStorage().removeItem('simulation-description');
+    userStorage().removeItem('simulation-introduction');
+    userStorage().removeItem('simulation-sample');
+    userStorage().removeItem('simulation-sample-size');
+    userStorage().removeItem('last-loaded-modify-experiment-id');
     
     // Reset the modify experiment ref
     loadedModifyExperimentIdRef.current = null;
@@ -1044,6 +1035,11 @@ function SimulationPageContent() {
       }
     }
 
+    // Guests have no Supabase user; their id is the per-tab guest id.
+    if (isGuest && user?.user_id) {
+      parsedUser = { id: user.user_id };
+    }
+
     if (!parsedUser?.id) {
       alert("User session missing. Please refresh and try again.");
       return;
@@ -1079,14 +1075,14 @@ function SimulationPageContent() {
     setIsSimulationRunning(true);
     setSimulationProgress(0);
     setSimulationTaskId(uuid);
-    localStorage.setItem('simulation-task-id', uuid);
+    userStorage().setItem('simulation-task-id', uuid);
     const pendingInfo = {
       taskId: uuid,
       title: titleToUse,
       sample_name: selectedSampleDetails.name,
       created_at: new Date().toISOString()
     };
-    localStorage.setItem('simulation-pending', JSON.stringify(pendingInfo));
+    userStorage().setItem('simulation-pending', JSON.stringify(pendingInfo));
 
     // Show popup immediately so user can go straight to dashboard
     setShowSubmittedModal(true);
@@ -1094,36 +1090,30 @@ function SimulationPageContent() {
     // Fire backend request in background (do not block; server may need to warm up)
     (async () => {
       try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const accessToken = session?.access_token;
-        if (!accessToken) {
-          throw new Error("No Supabase access token found");
-        }
+        const { status: httpStatus, body: result } = await startEvaluation(uuid, jsonData);
 
-        const prod = process.env.NEXT_PUBLIC_DEV || "production";
-        const url =
-          prod === "development"
-            ? "http://127.0.0.1:5000/api/evaluate"
-            : "https://cognition-backend-81313456654.us-west1.run.app/api/evaluate";
-
-        const response = await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({ id: uuid, data: jsonData }),
-        });
-
-        const result = await response.json().catch(() => ({}));
-
-        if (response.status === 402) {
+        if (httpStatus === 402) {
           const err = new Error(result.message || "Not enough credits to run this simulation.");
           (err as any).insufficientCredits = true;
           throw err;
         }
+        if (result.error === "guest_limit" || result.error === "guest_busy") {
+          const err = new Error(result.message || "Guest run limit reached.");
+          (err as any).guestLimit = true;
+          throw err;
+        }
         if (result.status !== "started") {
           throw new Error(result.message || "Simulation failed to start");
+        }
+
+        if (isGuest) {
+          toast.success("Simulation started", {
+            description:
+              typeof result.runs_left === "number"
+                ? `Guest run with ${result.max_samples} personas. ${result.runs_left} free run${result.runs_left === 1 ? "" : "s"} left.`
+                : "Guest run started.",
+          });
+          return;
         }
 
         // Success: tell the user how many free runs they have left.
@@ -1143,9 +1133,14 @@ function SimulationPageContent() {
         setSimulationProgress(null);
         setSimulationTaskId(null);
         setShowSubmittedModal(false);
-        localStorage.removeItem('simulation-task-id');
-        localStorage.removeItem('simulation-pending');
-        if ((error as any)?.insufficientCredits) {
+        userStorage().removeItem('simulation-task-id');
+        userStorage().removeItem('simulation-pending');
+        if ((error as any)?.guestLimit) {
+          toast.error("Guest limit reached", {
+            description: (error as Error).message,
+            action: { label: "Sign up", onClick: () => router.push("/?signup=1") },
+          });
+        } else if ((error as any)?.insufficientCredits) {
           void refreshCredits();
           toast.error("Not enough credits", {
             description: (error as Error).message,
@@ -1173,8 +1168,8 @@ function SimulationPageContent() {
     setIsSimulationRunning(false);
     setSimulationTaskId(null);
     setSimulationProgress(null);
-    localStorage.removeItem("simulation-task-id");
-    localStorage.removeItem("simulation-pending");
+    userStorage().removeItem("simulation-task-id");
+    userStorage().removeItem("simulation-pending");
     // The charge is applied just after the run is marked Completed.
     setTimeout(() => void refreshCredits(), 3000);
 
@@ -1476,10 +1471,10 @@ function SimulationPageContent() {
       setIsSimulationRunning(false);
       setSimulationTaskId(null);
       setSimulationProgress(null);
-      localStorage.removeItem('simulation-task-id');
-      localStorage.removeItem('simulation-pending');
+      userStorage().removeItem('simulation-task-id');
+      userStorage().removeItem('simulation-pending');
 
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("*")
         .eq("experiment_id", experimentId)
@@ -1604,19 +1599,19 @@ function SimulationPageContent() {
   // Load title, description, introduction, and sample size from localStorage on mount (only if not in modify mode and not new simulation)
   useEffect(() => {
     if (!modifyExperimentId && !isNewSimulation) {
-      const savedTitle = localStorage.getItem('simulation-title');
+      const savedTitle = userStorage().getItem('simulation-title');
       if (savedTitle) {
         setProcessTitle(savedTitle);
       }
-      const savedDescription = localStorage.getItem('simulation-description');
+      const savedDescription = userStorage().getItem('simulation-description');
       if (savedDescription !== null) {
         setProcessDescription(savedDescription);
       }
-      const savedIntroduction = localStorage.getItem('simulation-introduction');
+      const savedIntroduction = userStorage().getItem('simulation-introduction');
       if (savedIntroduction !== null) {
         setStudyIntroduction(savedIntroduction);
       }
-      const savedSampleSize = localStorage.getItem('simulation-sample-size');
+      const savedSampleSize = userStorage().getItem('simulation-sample-size');
       if (savedSampleSize !== null) {
         const num = parseInt(savedSampleSize, 10);
         const clamped = Number.isNaN(num) ? 10 : Math.min(50, Math.max(10, num));
@@ -1631,38 +1626,38 @@ function SimulationPageContent() {
   // (clear only on "new simulation" or "clear all")
   useEffect(() => {
     if (processTitle) {
-      localStorage.setItem('simulation-title', processTitle);
+      userStorage().setItem('simulation-title', processTitle);
     }
   }, [processTitle]);
 
   useEffect(() => {
     if (studyIntroduction) {
-      localStorage.setItem('simulation-introduction', studyIntroduction);
+      userStorage().setItem('simulation-introduction', studyIntroduction);
     }
   }, [studyIntroduction]);
 
   useEffect(() => {
     if (processDescription) {
-      localStorage.setItem('simulation-description', processDescription);
+      userStorage().setItem('simulation-description', processDescription);
     }
   }, [processDescription]);
 
   useEffect(() => {
     if (sampleSize >= 10 && sampleSize <= 50) {
-      localStorage.setItem('simulation-sample-size', String(sampleSize));
+      userStorage().setItem('simulation-sample-size', String(sampleSize));
     }
   }, [sampleSize]);
 
   // When samples load, validate selectedSample (from lazy init or localStorage) and clear if invalid
   useEffect(() => {
     if (!modifyExperimentId && !isNewSimulation && samples.length > 0) {
-      const savedSample = localStorage.getItem('simulation-sample');
+      const savedSample = userStorage().getItem('simulation-sample');
       if (savedSample) {
         const sampleExists = samples.some(sample => sample.id === savedSample);
         if (sampleExists) {
           setSelectedSample(savedSample);
         } else {
-          localStorage.removeItem('simulation-sample');
+          userStorage().removeItem('simulation-sample');
           setSelectedSample('');
         }
       }
@@ -1672,7 +1667,7 @@ function SimulationPageContent() {
   // Save selected sample to localStorage when set; never remove here so refresh doesn't wipe cache
   useEffect(() => {
     if (selectedSample) {
-      localStorage.setItem('simulation-sample', selectedSample);
+      userStorage().setItem('simulation-sample', selectedSample);
     }
   }, [selectedSample]);
 
@@ -1687,14 +1682,14 @@ function SimulationPageContent() {
     } else if (!modifyExperimentId) {
       loadedModifyExperimentIdRef.current = null;
       originalExperimentDataRef.current = null;
-      localStorage.removeItem('last-loaded-modify-experiment-id');
+      userStorage().removeItem('last-loaded-modify-experiment-id');
     }
   }, [modifyExperimentId, user, isAuthenticated, samples.length, measures.length]);
 
   // Load simulation task_id from localStorage on mount (only if not in modify mode)
   useEffect(() => {
     if (user && isAuthenticated && !modifyExperimentId) {
-      const savedTaskId = localStorage.getItem('simulation-task-id');
+      const savedTaskId = userStorage().getItem('simulation-task-id');
       if (savedTaskId) {
         setSimulationTaskId(savedTaskId);
         setIsSimulationRunning(true);
@@ -1947,7 +1942,7 @@ function SimulationPageContent() {
               value={selectedModel}
               onChange={(e) => {
                 setSelectedModel(e.target.value);
-                localStorage.setItem('simulation-model', e.target.value);
+                userStorage().setItem('simulation-model', e.target.value);
               }}
               disabled={simulationHasBeenRun}
             >
@@ -1991,11 +1986,11 @@ function SimulationPageContent() {
                 type="number"
                 min={10}
                 max={50}
-                value={sampleSizeInput}
+                value={isGuest ? "10" : sampleSizeInput}
                 onChange={(e) => setSampleSizeInput(e.target.value)}
                 onFocus={() => setIsSampleSizeFocused(true)}
-                readOnly={simulationHasBeenRun}
-                disabled={simulationHasBeenRun}
+                readOnly={simulationHasBeenRun || isGuest}
+                disabled={simulationHasBeenRun || isGuest}
                 onBlur={() => {
                   setIsSampleSizeFocused(false);
                   const raw = sampleSizeInput.trim();
@@ -2035,7 +2030,9 @@ function SimulationPageContent() {
               {!isSampleSizeFocused && sampleSizeError && (
                 <p className="mt-1 text-xs text-red-600">{sampleSizeError}</p>
               )}
-              <p className="mt-0.5 text-xs text-gray-500">Min 10, max 50</p>
+              <p className="mt-0.5 text-xs text-gray-500">
+                {isGuest ? "Guest runs use 10 personas. Sign up to run up to 50." : "Min 10, max 50"}
+              </p>
             </div>
 
             {selectedSample && getSelectedSampleDetails() && (

@@ -18,6 +18,7 @@ def create_progress_updater(
     get_client: Optional[Callable] = None,
     jwt: Optional[str] = None,
     no_throttle: bool = False,
+    on_progress: Optional[Callable[[int], None]] = None,
 ):
     """
     Returns a callback for as_completed loops. Thread-safe.
@@ -31,6 +32,8 @@ def create_progress_updater(
         get_client: Optional factory (e.g. get_supabase_client) for fresh client per write (thread-safe)
         jwt: JWT to pass to get_client when creating client
         no_throttle: If True, write on every completion (for long-running phases like evaluate)
+        on_progress: Optional callback receiving the rounded percentage instead of
+            writing to Supabase (used for guest runs, which are never persisted)
 
     Returns:
         Callable that should be invoked after each item completes
@@ -60,6 +63,12 @@ def create_progress_updater(
             else:
                 pct_to_write = None
         if pct_to_write is not None:
+            if on_progress is not None:
+                try:
+                    on_progress(pct_to_write)
+                except Exception:
+                    pass
+                return
             try:
                 client = _get_client()
                 print(f"[progress] Writing progress: {pct_to_write}", flush=True)

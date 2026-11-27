@@ -16,8 +16,9 @@ import { LogOut, MousePointer, Check, Lock, Brain, Users, Laptop, LineChart, Shi
 import { Card, CardContent } from "@/components/ui/card"
 import OneTapComponent from "./components/onetap"
 import EmailOtpLogin from "./components/EmailOtpLogin"
-import { supabase } from "./utils/supabase"
+import { db } from "./utils/db";
 import { useAuth } from "./hooks/useAuth"
+import { startGuestSession } from "./utils/guest"
 
 // Type declarations for Google API
 declare global {
@@ -44,9 +45,16 @@ interface Draft {
 
 export default function Home() {
   const router = useRouter()
-  const { user, isLoading, isAuthenticated, signOut } = useAuth()
+  const { user, isLoading, isAuthenticated, isGuest, signOut } = useAuth()
+  const hasAccount = isAuthenticated && !isGuest
   const [drafts, setDrafts] = useState<Draft[]>([])
   const [loadingDrafts, setLoadingDrafts] = useState(false)
+
+  // Try the app without an account: data stays in this tab only.
+  const handleTryAsGuest = () => {
+    startGuestSession()
+    router.push("/dashboard")
+  }
 
   // Handle sign out.
   const handleSignOut = async () => {
@@ -57,7 +65,7 @@ export default function Home() {
   const fetchDrafts = async (userId: string) => {
     setLoadingDrafts(true)
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("experiments")
         .select("experiment_id, experiment_data, created_at")
         .eq("user_id", userId)
@@ -99,7 +107,7 @@ export default function Home() {
     if (!user) return
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from("experiments")
         .delete()
         .eq("experiment_id", experimentId)
@@ -122,9 +130,9 @@ export default function Home() {
   // Push user data to user_emails table when user is authenticated
   useEffect(() => {
     const pushUserToDatabase = async () => {
-      if (user && isAuthenticated) {
+      if (user && hasAccount) {
         try {
-          const { error: insertError } = await supabase
+          const { error: insertError } = await db
             .from('user_emails')
             .upsert({
               uuid: crypto.randomUUID(),
@@ -145,16 +153,16 @@ export default function Home() {
     }
     
     pushUserToDatabase()
-  }, [user, isAuthenticated])
+  }, [user, hasAccount])
 
   // Fetch drafts when user is authenticated
   useEffect(() => {
-    if (user && isAuthenticated) {
+    if (user && hasAccount) {
       fetchDrafts(user.user_id)
     } else {
       setDrafts([])
     }
-  }, [user, isAuthenticated])
+  }, [user, hasAccount])
 
   // Return the home page.
   return (
@@ -173,7 +181,7 @@ export default function Home() {
                 Your gateway to cutting-edge cognitive simulations powered by artificial intelligence. Experience the future
                 of social scientific experimentation today.
               </p>
-              {isAuthenticated && user ? (
+              {hasAccount && user ? (
                 <div className="flex gap-3">
                   <Link href="/dashboard">
                     <button
@@ -200,6 +208,26 @@ export default function Home() {
                     <div className="h-px flex-1 bg-gray-200" />
                   </div>
                   <EmailOtpLogin />
+                  <div className="flex w-[250px] items-center gap-3 text-xs text-gray-400">
+                    <div className="h-px flex-1 bg-gray-200" />
+                    or
+                    <div className="h-px flex-1 bg-gray-200" />
+                  </div>
+                  <div className="w-[250px]">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={handleTryAsGuest}
+                      className="w-full border-[#8302AE] text-[#8302AE] hover:bg-[#8302AE] hover:text-white"
+                    >
+                      {isGuest ? "Continue as guest" : "Try as guest"}
+                    </Button>
+                    <p className="mt-2 text-xs text-gray-500 leading-snug">
+                      {isGuest
+                        ? "Sign in above to save the work from your guest session to an account."
+                        : "No account needed. Your work stays in this browser tab and is erased when you close it."}
+                    </p>
+                  </div>
                 </div>
               )}
             </div>

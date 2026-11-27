@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { supabase } from "../utils/supabase";
+import { isGuestSession } from "../utils/guest";
 import { Button } from "./ui/button";
 import { Input } from "../../components/ui/input";
 import { Textarea } from "../../components/ui/textarea";
@@ -397,21 +398,25 @@ export default function PDFImportModal({ isOpen, onClose, onImport }: PDFImportM
     }, 400);
 
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const accessToken = session?.access_token;
-      if (!accessToken) {
-        throw new Error("Your session expired. Please sign in again.");
-      }
-
+      // Guests send no token (rate-limited server-side); signed-in users must have one.
+      let headers: Record<string, string> = {};
       const formData = new FormData();
       formData.append("file", selectedFile);
-      if (session?.user?.id) {
-        formData.append("user_id", session.user.id);
+      if (!isGuestSession()) {
+        const { data: { session } } = await supabase.auth.getSession();
+        const accessToken = session?.access_token;
+        if (!accessToken) {
+          throw new Error("Your session expired. Please sign in again.");
+        }
+        headers = { Authorization: `Bearer ${accessToken}` };
+        if (session?.user?.id) {
+          formData.append("user_id", session.user.id);
+        }
       }
 
       const response = await fetch(getParsePdfUrl(), {
         method: "POST",
-        headers: { Authorization: `Bearer ${accessToken}` },
+        headers,
         body: formData,
         signal: controller.signal,
       });

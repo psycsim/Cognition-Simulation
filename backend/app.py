@@ -21,6 +21,8 @@ from utils.graph import normalize_graph, validate_graph
 from utils.sampling import generate_personas, personas_match
 from utils.llm import get_llm, resolve_model_name, DEFAULT_MODEL
 from utils.progress import create_progress_updater
+from utils import guest as guest_limits
+from utils.guest import GuestRunSink, guest_runs, client_ip
 from utils.llm import extract_usage
 from utils.pricing import (
     compute_prompt_and_eval_cost,
@@ -284,11 +286,109 @@ STRIPE_MIN_AMOUNT = 1       # $1
 STRIPE_MAX_AMOUNT = 10000   # $10,000
 
 
-def run_evaluation(uuid, data, model_name, jwt=None):
+class SupabaseRunSink:
+    """Where run_evaluation sends progress and results for a signed-in user's
+    run: the experiments row, the samples persona cache, the tokens table, the
+    llm-responses bucket, and the user's credit balance."""
+
+    def __init__(self, uuid, data, jwt=None):
+        self.uuid = uuid
+        self.data = data
+        self.jwt = jwt
+        self.supabase = get_supabase_client(jwt)
+
+    def progress(self, pct):
+        self.supabase.table("experiments").update({"progress": pct}).eq("experiment_id", self.uuid).execute()
+
+    def make_progress_updater(self, min_pct, max_pct, total_items):
+        return create_progress_updater(
+            self.uuid, self.supabase, min_pct, max_pct, total_items,
+            get_client=get_supabase_client, jwt=self.jwt, no_throttle=True
+        )
+
+    def load_cached_personas(self, sample):
+        sample_id = sample['id']
+        try:
+            sample_response = self.supabase.table("samples").select("persona").eq("id", sample_id).execute()
+            if sample_response.data:
+                return sample_response.data[0].get('persona')
+        except Exception as e:
+            logger.warning(f"Could not read cached personas for sample {sample_id}: {e}")
+        return None
+
+    def cache_personas(self, sample, personas):
+        sample_id = sample['id']
+        try:
+            self.supabase.table("samples").update({"persona": personas}).eq("id", sample_id).execute()
+        except Exception as e:
+            logger.warning(f"Could not cache personas for sample {sample_id}: {e}")
+
+    def record_tokens(self, row):
+        self.supabase.table("tokens").insert({
+            "id": self.uuid,
+            "experiment_id": self.uuid,
+            "operation": "simulation",
+            "user_id": self.data.get("user_id"),
+            **row,
+        }).execute()
+
+    def store_result(self, path):
+        # Upload evaluation results to Supabase storage
+        bucket_name = "llm-responses"
+        with open(path, 'rb') as f:
+            self.supabase.storage.from_(bucket_name).upload(
+                path=f'llm/{path}',
+                file=f,
+            )
+        return self.supabase.storage.from_(bucket_name).get_public_url(f'llm/{path}')
+
+    def complete(self, result_url):
+        # Update progress to 90% - File uploaded
+        self.supabase.table("experiments").update({
+            "progress": 90,
+        }).eq("experiment_id", self.uuid).execute()
+
+        self.supabase.table("experiments").update({
+            "url": result_url,
+        }).eq("experiment_id", self.uuid).execute()
+
+        # Update progress to 100% - Completed
+        self.supabase.table("experiments").update({
+            "progress": 100,
+            "status": "Completed"
+        }).eq("experiment_id", self.uuid).execute()
+
+    def fail(self, message=""):
+        # Create a new Supabase client for error handling
+        supabase = get_supabase_client(self.jwt)
+        supabase.table("experiments").update({
+            "status": "Failed",
+        }).eq("experiment_id", self.uuid).execute()
+
+    def charge(self, amount_usd):
+        # Charge the user: token cost + flat run fee (free credits are used first).
+        if charge_and_record(self.data.get("user_id"), self.uuid, amount_usd) is None:
+            logger.error("Run %s completed but charging user %s $%.6f failed",
+                         self.uuid, self.data.get("user_id"), amount_usd)
+
+
+class GuestEvaluationSink(GuestRunSink):
+    """GuestRunSink plus the progress-updater factory run_evaluation needs."""
+
+    def make_progress_updater(self, min_pct, max_pct, total_items):
+        return create_progress_updater(
+            self.run_id, None, min_pct, max_pct, total_items,
+            no_throttle=True, on_progress=self.progress
+        )
+
+
+def run_evaluation(uuid, data, model_name, jwt=None, sink=None):
+    """Run a simulation in the background. `sink` decides where progress and
+    results go: Supabase for signed-in users (default), memory for guests."""
     fn = None  # Initialize fn variable for cleanup
     try:
-        # Create a new Supabase client for this request
-        supabase = get_supabase_client(jwt)
+        if sink is None:
+            sink = SupabaseRunSink(uuid, data, jwt)
 
         # Resolve the step graph before doing any work. Legacy experiments have
         # no graph keys and normalize into a straight chain.
@@ -308,37 +408,24 @@ def run_evaluation(uuid, data, model_name, jwt=None):
         # Build exactly num_samples personas matching the sample's distributions.
         # The last set is cached on the sample and reused while it still matches
         # the current attributes and size; editing a distribution invalidates it.
-        sample_id = data.get('sample')['id']
         attributes = data.get('sample').get('attributes') or []
-        cached_personas = None
-        try:
-            sample_response = supabase.table("samples").select("persona").eq("id", sample_id).execute()
-            if sample_response.data:
-                cached_personas = sample_response.data[0].get('persona')
-        except Exception as e:
-            logger.warning(f"Could not read cached personas for sample {sample_id}: {e}")
+        cached_personas = sink.load_cached_personas(data.get('sample'))
 
         if personas_match(cached_personas, attributes, num_samples):
             random_samples = sorted(cached_personas, key=lambda x: x.get('number', 0))
         else:
             random_samples = generate_personas(attributes, num_samples)
-            try:
-                supabase.table("samples").update({"persona": random_samples}).eq("id", sample_id).execute()
-            except Exception as e:
-                logger.warning(f"Could not cache personas for sample {sample_id}: {e}")
+            sink.cache_personas(data.get('sample'), random_samples)
 
         # Update progress to 10% - Setup complete, starting baseline
-        supabase.table("experiments").update({"progress": 10}).eq("experiment_id", uuid).execute()
+        sink.progress(10)
 
         # Generate baseline prompt and get token usage (progress 10-30% via callback)
         sample = data.get('sample')
         # Add the generated personas to the sample object
         sample['persona'] = random_samples
 
-        on_baseline_row = create_progress_updater(
-            uuid, supabase, 10, 30, num_samples,
-            get_client=get_supabase_client, jwt=jwt, no_throttle=True
-        )
+        on_baseline_row = sink.make_progress_updater(10, 30, num_samples)
         df, prompt_tokens, scale_answers = baseline_prompt(
             data, model_name, sample, progress_callback=on_baseline_row,
             parents=step_parents, children=step_children
@@ -348,10 +435,7 @@ def run_evaluation(uuid, data, model_name, jwt=None):
         steps = data.get('steps', [])
         num_cols_per_row = max(1, df.shape[1] - 1)
         total_eval_units = df.shape[0] * num_cols_per_row
-        on_eval_unit = create_progress_updater(
-            uuid, supabase, 30, 80, total_eval_units,
-            get_client=get_supabase_client, jwt=jwt, no_throttle=True
-        )
+        on_eval_unit = sink.make_progress_updater(30, 80, total_eval_units)
         summary_spec = {
             'title': data.get('title', ''),
             'run_date': datetime.now().strftime('%Y-%m-%d %H:%M'),
@@ -381,7 +465,7 @@ def run_evaluation(uuid, data, model_name, jwt=None):
         total_eval_output_token = sum(token_dict.get('gemini_response_tokens', 0) for token_dict in (eval_tokens or []))
         total_eval_total_token = sum(token_dict.get('gemini_total_tokens', 0) for token_dict in (eval_tokens or []))
 
-        # Store token usage and cost in Supabase
+        # Store token usage and cost
         total_tokens = total_prompt_total_token + total_eval_total_token
         prompt_cost, eval_cost = compute_prompt_and_eval_cost(
             total_prompt_input_token,
@@ -391,11 +475,7 @@ def run_evaluation(uuid, data, model_name, jwt=None):
             model_name=model_name,
         )
         total_cost = prompt_cost + eval_cost
-        supabase.table("tokens").insert({
-            "id": uuid,
-            "experiment_id": uuid,
-            "operation": "simulation",
-            "user_id": data.get("user_id"),
+        sink.record_tokens({
             "prompt_input_token": total_prompt_input_token,
             "prompt_output_token": total_prompt_output_token,
             "prompt_total_token": total_prompt_total_token,
@@ -406,53 +486,32 @@ def run_evaluation(uuid, data, model_name, jwt=None):
             "prompt_cost": prompt_cost,
             "eval_cost": eval_cost,
             "total_cost": total_cost,
-        }).execute()
+        })
+        if isinstance(sink, GuestRunSink):
+            logger.info("Guest run %s cost $%.6f (%d tokens, model %s)",
+                        uuid, total_cost, total_tokens, model_name)
 
-        # Upload evaluation results to Supabase storage
-        bucket_name = "llm-responses"
-        with open(fn, 'rb') as f:
-            upload_response = supabase.storage.from_(bucket_name).upload(
-                path=f'llm/{fn}',
-                file=f,
-            )
+        result_url = sink.store_result(fn)
         os.remove(fn)
-        public_url = supabase.storage.from_(bucket_name).get_public_url(
-            f'llm/{fn}')
-        # sim_matrix['public_url'] = public_url
+        sink.complete(result_url)
 
-        # Update progress to 90% - File uploaded
-        supabase.table("experiments").update({
-            "progress": 90,
-        }).eq("experiment_id", uuid).execute()
-
-        response = supabase.table("experiments").update({
-            "url": public_url,
-        }).eq("experiment_id", uuid).execute()
-
-        # Update progress to 100% - Completed
-        supabase.table("experiments").update({
-            "progress": 100,
-            "status": "Completed"
-        }).eq("experiment_id", uuid).execute()
-
-        # Charge the user: token cost + flat run fee (free credits are used first).
-        charge_amount = round(total_cost + RUN_FEE_USD, 6)
-        if charge_and_record(data.get("user_id"), uuid, charge_amount) is None:
-            logger.error("Run %s completed but charging user %s $%.6f failed",
-                         uuid, data.get("user_id"), charge_amount)
+        sink.charge(round(total_cost + RUN_FEE_USD, 6))
     except Exception as e:
         logger.exception("Evaluation failed")
-        # Create a new Supabase client for error handling
-        supabase = get_supabase_client(jwt)
-        supabase.table("experiments").update({
-            "status": "Failed",
-        }).eq("experiment_id", uuid).execute()
+        try:
+            if sink is not None:
+                sink.fail(str(e))
+            else:
+                SupabaseRunSink(uuid, data, jwt).fail(str(e))
+        except Exception:
+            logger.exception("Could not mark run %s as failed", uuid)
         # Clean up temporary file
         try:
             if fn and os.path.exists(fn):
                 os.remove(fn)
         except:
             pass
+
 
 class Evaluation(Resource):
     """
@@ -588,6 +647,21 @@ class Progress(Resource):
             return {"status": "error", "message": str(e)}, 500
 
 
+def guest_ai_gate():
+    """Requests without a verified account (guests) may use the AI helpers,
+    rate-limited per client IP. Returns (verified_user_id, error_response)."""
+    verified_user_id = get_verified_user_id(jwt_from_request())
+    if verified_user_id:
+        return verified_user_id, None
+    if not guest_limits.ai_calls_per_ip.try_acquire(client_ip(request)):
+        return None, ({
+            "status": "error",
+            "error": "guest_limit",
+            "message": "Guest AI limit reached. Please try again later, or sign up for an account.",
+        }, 429)
+    return None, None
+
+
 class GenerateSteps(Resource):
     """
     Resource for generating simulation steps from a user prompt using Gemini.
@@ -607,6 +681,9 @@ class GenerateSteps(Resource):
         logger.info(f"[{request_id}] GenerateSteps POST request received")
         
         try:
+            verified_user_id, limited = guest_ai_gate()
+            if limited:
+                return limited
             data = request.get_json()
             logger.debug(f"[{request_id}] Request data received: {json.dumps(data, indent=2)[:500]}")  # Log first 500 chars
             
@@ -655,8 +732,10 @@ class GenerateSteps(Resource):
                     auth_header = request.headers.get("Authorization")
                     jwt = auth_header.split("Bearer ")[1] if auth_header and auth_header.startswith("Bearer ") else None
                     supabase_client = get_supabase_client(jwt)
-                    verified_user_id = get_verified_user_id(jwt)
-                    user_id = verified_user_id or data.get("user_id")
+                    # Guests (no verified account) are never recorded.
+                    user_id = verified_user_id
+                    if user_id is None:
+                        logger.info(f"[{request_id}] Guest generate_steps cost ${compute_cost(prompt_count, output_count, DEFAULT_MODEL):.6f}")
                     if user_id is not None:
                         gen_prompt_cost = compute_cost(prompt_count, output_count, DEFAULT_MODEL)
                         token_row_id = str(uuid.uuid4())
@@ -691,7 +770,7 @@ class GenerateSteps(Resource):
             try:
                 logger.info(f"[{request_id}] ========== FULL LLM RESPONSE ==========")
                 logger.info(f"[{request_id}] Response text length: {len(response_text)} characters")
-                logger.info(f"[{request_id}] Full response:\n{response_text}")
+                logger.debug(f"[{request_id}] Full response:\n{response_text}")
                 logger.info(f"[{request_id}] ========================================")
 
                 # Strip markdown code fences if the LLM wrapped the response
@@ -1053,6 +1132,9 @@ class ParsePDF(Resource):
         logger.info(f"[{request_id}] ParsePDF POST request received")
 
         try:
+            verified_user_id, limited = guest_ai_gate()
+            if limited:
+                return limited
             uploaded = request.files.get('file')
             if uploaded is None:
                 logger.warning(f"[{request_id}] Missing 'file' in request")
@@ -1114,8 +1196,10 @@ class ParsePDF(Resource):
                     auth_header = request.headers.get("Authorization")
                     jwt = auth_header.split("Bearer ")[1] if auth_header and auth_header.startswith("Bearer ") else None
                     supabase_client = get_supabase_client(jwt)
-                    verified_user_id = get_verified_user_id(jwt)
-                    user_id = verified_user_id or request.form.get("user_id")
+                    # Guests (no verified account) are never recorded.
+                    user_id = verified_user_id
+                    if user_id is None:
+                        logger.info(f"[{request_id}] Guest parse_pdf cost ${compute_cost(prompt_count, output_count, DEFAULT_MODEL):.6f}")
                     if user_id is not None:
                         parse_prompt_cost = compute_cost(prompt_count, output_count, DEFAULT_MODEL)
                         token_row_id = str(uuid.uuid4())
@@ -1315,6 +1399,136 @@ class Credits(Resource):
         }
 
 
+GUEST_ID_RE = re.compile(r"^[0-9a-fA-F-]{32,36}$")
+
+
+def _guest_quota(guest_id, ip):
+    return {
+        "runs_left": min(
+            guest_limits.runs_per_guest.remaining(guest_id),
+            guest_limits.runs_per_ip.remaining(ip),
+        ),
+        "max_runs": guest_limits.GUEST_MAX_RUNS_PER_GUEST,
+        "max_samples": guest_limits.GUEST_MAX_SAMPLES,
+        "max_steps": guest_limits.GUEST_MAX_STEPS,
+        "model": DEFAULT_MODEL,
+        "ai_calls_left": guest_limits.ai_calls_per_ip.remaining(ip),
+    }
+
+
+class GuestQuota(Resource):
+    """How many free guest runs this browser/IP has left, and the guest caps."""
+
+    def get(self):
+        guest_id = request.args.get("guest_id", "")
+        if not GUEST_ID_RE.match(guest_id):
+            return {"status": "error", "message": "Invalid guest id"}, 400
+        return {"status": "success", **_guest_quota(guest_id, client_ip(request))}
+
+
+class GuestEvaluation(Resource):
+    """
+    Start a simulation for a guest (no account). Nothing is written to Supabase:
+    the sample travels in the request, and progress/results stay in memory
+    until the browser fetches them (see GuestProgress).
+    """
+
+    def post(self):
+        try:
+            body = request.get_json() or {}
+            run_id = str(body.get("id") or "")
+            guest_id = str(body.get("guest_id") or "")
+            data = body.get("data") or {}
+            if not GUEST_ID_RE.match(run_id) or not GUEST_ID_RE.match(guest_id):
+                return {"status": "error", "message": "Invalid run or guest id"}, 400
+            sample = data.get("sample") or {}
+            if not isinstance(sample, dict) or not sample.get("attributes"):
+                return {"status": "error", "message": "A sample with attributes is required."}, 400
+            steps = data.get("steps") or []
+            if not steps:
+                return {"status": "error", "message": "Add at least one step to run a simulation."}, 400
+            if len(steps) > guest_limits.GUEST_MAX_STEPS:
+                return {
+                    "status": "error",
+                    "error": "guest_limit",
+                    "message": f"Guest simulations can have at most {guest_limits.GUEST_MAX_STEPS} steps. Sign up to run larger simulations.",
+                }, 400
+
+            ip = client_ip(request)
+            if not guest_limits.runs_per_guest.try_acquire(guest_id):
+                return {
+                    "status": "error",
+                    "error": "guest_limit",
+                    "message": "You've used all your free guest runs. Sign up to keep running simulations.",
+                    **_guest_quota(guest_id, ip),
+                }, 429
+            if not guest_limits.runs_per_ip.try_acquire(ip):
+                guest_limits.runs_per_guest.release(guest_id)
+                return {
+                    "status": "error",
+                    "error": "guest_limit",
+                    "message": "The guest run limit for your network has been reached for today. Sign up to keep running simulations.",
+                    **_guest_quota(guest_id, ip),
+                }, 429
+            if not guest_runs.create(run_id, guest_id, ip):
+                guest_limits.runs_per_guest.release(guest_id)
+                guest_limits.runs_per_ip.release(ip)
+                return {
+                    "status": "error",
+                    "error": "guest_busy",
+                    "message": "A guest simulation is already running. Please wait for it to finish.",
+                }, 429
+
+            # Guest caps: fixed small sample, default (cheapest) model, no user.
+            data = {
+                **data,
+                "iters": guest_limits.GUEST_MAX_SAMPLES,
+                "model": DEFAULT_MODEL,
+                "user_id": None,
+            }
+            thread = threading.Thread(
+                target=run_evaluation,
+                args=(run_id, data, DEFAULT_MODEL),
+                kwargs={"sink": GuestEvaluationSink(run_id)},
+            )
+            thread.start()
+            return {"status": "started", "task_id": run_id, **_guest_quota(guest_id, ip)}
+        except Exception as e:
+            logger.exception("Guest evaluation failed to start")
+            return {"status": "error", "message": str(e)}, 500
+
+
+class GuestProgress(Resource):
+    """Progress for a guest run. Once Completed, includes the result file (as a
+    data URL) and the personas used, so the browser can store them locally."""
+
+    def get(self):
+        run_id = request.args.get("task_id", "")
+        guest_id = request.args.get("guest_id", "")
+        run = guest_runs.get(run_id, guest_id)
+        if run is None:
+            return {"status": "not_found", "message": "Run not found or expired."}, 404
+        payload = {
+            "experiment_id": run_id,
+            "progress": run["progress"],
+            "status": run["status"],
+            "error": run["error"],
+        }
+        if run["status"] == "Completed":
+            payload["url"] = run["result_data_url"]
+            payload["personas"] = run["personas"]
+        return {"status": "success", "progress": payload}
+
+
+class GuestDiscard(Resource):
+    """The browser saved a finished guest run: forget it immediately."""
+
+    def post(self):
+        body = request.get_json() or {}
+        guest_runs.discard(str(body.get("task_id") or ""), str(body.get("guest_id") or ""))
+        return {"status": "success"}
+
+
 # Register the resources with the API
 api.add_resource(Evaluation, "/evaluate")
 api.add_resource(Progress, "/progress")
@@ -1323,6 +1537,10 @@ api.add_resource(ParsePDF, "/parse-pdf")
 api.add_resource(Checkout, "/checkout")
 api.add_resource(CheckoutVerify, "/checkout/verify")
 api.add_resource(Credits, "/credits")
+api.add_resource(GuestQuota, "/guest/quota")
+api.add_resource(GuestEvaluation, "/guest/evaluate")
+api.add_resource(GuestProgress, "/guest/progress")
+api.add_resource(GuestDiscard, "/guest/discard")
 
 # Register the API blueprint with the Flask application
 app.register_blueprint(api_bp, url_prefix="/api")

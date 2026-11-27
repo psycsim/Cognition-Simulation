@@ -7,7 +7,7 @@ import { ChevronDown, ChevronUp, Plus, Users, MoreVertical, Trash2, Edit, Edit2,
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
 import { useAuth } from "../hooks/useAuth";
 import AuthLoading from "../components/auth-loading";
 import AppLayout from "../components/layout/AppLayout";
@@ -18,6 +18,7 @@ import { toSampleAttributesJson, type Attribute } from "../data/attributeCatalog
 import type { SampleAttributeJson } from "../utils/distributions";
 import Spinner from "../components/ui/spinner";
 import SortableTableHeader from "../components/ui/SortableTableHeader";
+import { userStorage } from "../utils/guest";
 
 interface UserData {
   user_email: string;
@@ -85,7 +86,7 @@ export default function SamplesPage() {
   const [errorMessage, setErrorMessage] = useState<string>("");
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem('samples_expandedFolders');
+      const stored = userStorage().getItem('samples_expandedFolders');
       return stored ? new Set(JSON.parse(stored)) : new Set();
     } catch { return new Set(); }
   });
@@ -170,7 +171,7 @@ export default function SamplesPage() {
   );
 
   const getUserData = async (userId: string) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("user_emails")
       .select("user_email, user_id, pic_url")
       .eq("user_id", userId)
@@ -186,7 +187,7 @@ export default function SamplesPage() {
 
   const getFolders = async (userId: string) => {
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("folders")
         .select("*")
         .eq("user_id", userId)
@@ -202,7 +203,7 @@ export default function SamplesPage() {
       // Count samples in each folder
       const foldersWithCounts = await Promise.all(
         (data || []).map(async (folder) => {
-          const { count, error: countError } = await supabase
+          const { count, error: countError } = await db
             .from("samples")
             .select("*", { count: "exact", head: true })
             .eq("folder_id", folder.folder_id)
@@ -258,7 +259,7 @@ export default function SamplesPage() {
     setIsCreatingFolder(true);
     try {
       const folderId = crypto.randomUUID();
-      const { error } = await supabase
+      const { error } = await db
         .from("folders")
         .insert({
           folder_id: folderId,
@@ -306,7 +307,7 @@ export default function SamplesPage() {
     }
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from("folders")
         .update({ folder_name: newFolderRename.trim() })
         .eq("folder_id", folderToRename.id)
@@ -354,7 +355,7 @@ export default function SamplesPage() {
     setIsDeletingFolder(true);
     try {
       // First, delete all samples in the folder
-      const { data: folderSamples, error: fetchError } = await supabase
+      const { data: folderSamples, error: fetchError } = await db
         .from("samples")
         .select("id")
         .eq("folder_id", folderToDelete.id)
@@ -370,7 +371,7 @@ export default function SamplesPage() {
       // Delete all samples in the folder
       const sampleIds = folderSamples ? folderSamples.map(s => s.id) : [];
       if (sampleIds.length > 0) {
-        const { error: deleteSamplesError } = await supabase
+        const { error: deleteSamplesError } = await db
           .from("samples")
           .delete()
           .in("id", sampleIds)
@@ -385,7 +386,7 @@ export default function SamplesPage() {
       }
 
       // Then delete the folder itself
-      const { error: deleteFolderError } = await supabase
+      const { error: deleteFolderError } = await db
         .from("folders")
         .delete()
         .eq("folder_id", folderToDelete.id)
@@ -441,7 +442,7 @@ export default function SamplesPage() {
       const oldFolderId = sample.folder_id || null;
       const updateData: { folder_id: string | null } = { folder_id: folderId };
       
-      const { error: updateError } = await supabase
+      const { error: updateError } = await db
         .from("samples")
         .update(updateData)
         .eq("id", sampleId)
@@ -501,7 +502,7 @@ export default function SamplesPage() {
       } else {
         next.add(folderId);
       }
-      localStorage.setItem('samples_expandedFolders', JSON.stringify([...next]));
+      userStorage().setItem('samples_expandedFolders', JSON.stringify([...next]));
       return next;
     });
   };
@@ -561,7 +562,7 @@ export default function SamplesPage() {
   };
 
   const fetchSamples = async (userId: string) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("samples")
       .select("*")
       .eq("user_id", userId)
@@ -587,7 +588,7 @@ export default function SamplesPage() {
   };
 
   const insertSample = async (sampleData: { name: string; attributes: any; user_id: string; folder_id?: string | null }) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("samples")
       .insert([sampleData])
       .select()
@@ -752,7 +753,7 @@ export default function SamplesPage() {
     }
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from('samples')
         .delete()
         .eq('id', sampleId);
@@ -887,7 +888,7 @@ export default function SamplesPage() {
 
     // Update in database
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from('samples')
         .update({ attributes: updatedAttributes })
         .eq('id', sampleId);
@@ -920,7 +921,7 @@ export default function SamplesPage() {
     }
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from('samples')
         .update({ name: newSampleName.trim() })
         .eq('id', renamingSample);
@@ -975,7 +976,7 @@ export default function SamplesPage() {
       index === attributeIndex ? updated : attr
     );
 
-    const { error } = await supabase
+    const { error } = await db
       .from('samples')
       .update({ attributes: updatedAttributes, persona: null })
       .eq('id', sampleId);
@@ -1048,7 +1049,7 @@ export default function SamplesPage() {
       const attributesJson = toAttributesJson(selectedAttributes, attributeSelections);
 
       // Update in Supabase
-      const { error } = await supabase
+      const { error } = await db
         .from('samples')
         .update({ 
           name: sampleName || editingSample.name,

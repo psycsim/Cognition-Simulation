@@ -7,7 +7,7 @@ import { Plus, ChevronDown, ChevronRight, MoreVertical, Edit, Edit2, Copy, Trash
 import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
 import { useAuth } from "../hooks/useAuth";
 import AuthLoading from "../components/auth-loading";
 import AppLayout from "../components/layout/AppLayout";
@@ -17,6 +17,7 @@ import Spinner from "../components/ui/spinner";
 import SortableTableHeader from "../components/ui/SortableTableHeader";
 import type { DesiredValue, Measure } from "../types/measure";
 import { createMeasure, mapMeasureRow, updateMeasure } from "../utils/measures";
+import { userStorage } from "../utils/guest";
 
 interface UserData {
   user_email: string;
@@ -40,7 +41,7 @@ export default function MeasuresPage() {
   const [editingMeasure, setEditingMeasure] = useState<Measure | null>(null);
   const [expandedRows, setExpandedRows] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem('measures_expandedRows');
+      const stored = userStorage().getItem('measures_expandedRows');
       return stored ? new Set(JSON.parse(stored)) : new Set();
     } catch { return new Set(); }
   });
@@ -73,7 +74,7 @@ export default function MeasuresPage() {
   const [deletedItemName, setDeletedItemName] = useState<string>("");
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem('measures_expandedFolders');
+      const stored = userStorage().getItem('measures_expandedFolders');
       return stored ? new Set(JSON.parse(stored)) : new Set();
     } catch { return new Set(); }
   });
@@ -99,7 +100,7 @@ export default function MeasuresPage() {
   };
 
   const getUserData = async (userId: string) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("user_emails")
       .select("user_email, user_id, pic_url")
       .eq("user_id", userId)
@@ -115,7 +116,7 @@ export default function MeasuresPage() {
 
   const getFolders = async (userId: string) => {
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("folders")
         .select("*")
         .eq("user_id", userId)
@@ -131,7 +132,7 @@ export default function MeasuresPage() {
       // Count measures in each folder
       const foldersWithCounts = await Promise.all(
         (data || []).map(async (folder) => {
-          const { count, error: countError } = await supabase
+          const { count, error: countError } = await db
             .from("measures")
             .select("*", { count: "exact", head: true })
             .eq("folder_id", folder.folder_id)
@@ -187,7 +188,7 @@ export default function MeasuresPage() {
     setIsCreatingFolder(true);
     try {
       const folderId = crypto.randomUUID();
-      const { error } = await supabase
+      const { error } = await db
         .from("folders")
         .insert({
           folder_id: folderId,
@@ -232,7 +233,7 @@ export default function MeasuresPage() {
     }
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from("folders")
         .update({ folder_name: newFolderRename.trim() })
         .eq("folder_id", folderToRename.id)
@@ -276,7 +277,7 @@ export default function MeasuresPage() {
 
     setIsDeletingFolder(true);
     try {
-      const { data: folderMeasures, error: fetchError } = await supabase
+      const { data: folderMeasures, error: fetchError } = await db
         .from("measures")
         .select("id")
         .eq("folder_id", folderToDelete.id)
@@ -291,7 +292,7 @@ export default function MeasuresPage() {
 
       if (folderMeasures && folderMeasures.length > 0) {
         const measureIds = folderMeasures.map(m => m.id);
-        const { error: deleteMeasuresError } = await supabase
+        const { error: deleteMeasuresError } = await db
           .from("measures")
           .delete()
           .in("id", measureIds)
@@ -305,7 +306,7 @@ export default function MeasuresPage() {
         }
       }
 
-      const { error: deleteFolderError } = await supabase
+      const { error: deleteFolderError } = await db
         .from("folders")
         .delete()
         .eq("folder_id", folderToDelete.id)
@@ -354,7 +355,7 @@ export default function MeasuresPage() {
       const oldFolderId = measure.folder_id || null;
       const updateData: { folder_id: string | null } = { folder_id: folderId };
       
-      const { error: updateError } = await supabase
+      const { error: updateError } = await db
         .from("measures")
         .update(updateData)
         .eq("id", measureId)
@@ -403,7 +404,7 @@ export default function MeasuresPage() {
       } else {
         next.add(folderId);
       }
-      localStorage.setItem('measures_expandedFolders', JSON.stringify([...next]));
+      userStorage().setItem('measures_expandedFolders', JSON.stringify([...next]));
       return next;
     });
   };
@@ -465,7 +466,7 @@ export default function MeasuresPage() {
   const getMeasures = async (userId: string) => {
     setLoadingMeasures(true);
     try {
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("measures")
         .select("*")
         .eq("user_id", userId)
@@ -545,7 +546,7 @@ export default function MeasuresPage() {
     } else {
       newExpandedRows.add(measureId);
     }
-    localStorage.setItem('measures_expandedRows', JSON.stringify([...newExpandedRows]));
+    userStorage().setItem('measures_expandedRows', JSON.stringify([...newExpandedRows]));
     setExpandedRows(newExpandedRows);
   };
 
@@ -618,7 +619,7 @@ export default function MeasuresPage() {
     }
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from('measures')
         .update({ title: newMeasureName.trim() })
         .eq('id', renamingMeasure);
@@ -689,7 +690,7 @@ export default function MeasuresPage() {
       // Parse the range to get min and max values
       const [min, max] = measureToDuplicate.range.split(' - ').map(val => parseFloat(val.trim()));
 
-      const { data, error } = await supabase
+      const { data, error } = await db
         .from("measures")
         .insert({
           user_id: user.user_id,
@@ -739,7 +740,7 @@ export default function MeasuresPage() {
     const measureName = measure?.title || "Measure";
 
     try {
-      const { error } = await supabase
+      const { error } = await db
         .from("measures")
         .delete()
         .eq("id", measureToDelete);

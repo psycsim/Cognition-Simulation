@@ -23,10 +23,13 @@ export default function Sidebar({ currentPage, userData }: SidebarProps) {
   const collapseTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const pathname = usePathname();
   const wasNavigatingRef = useRef(false);
-  const { signOut } = useAuth();
+  const { signOut, isGuest } = useAuth();
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   const handleSignOut = async () => {
+    if (isGuest && !confirm("End your guest session? Everything you created will be erased.")) {
+      return;
+    }
     try {
       await signOut();
     } catch (error) {
@@ -194,7 +197,7 @@ export default function Sidebar({ currentPage, userData }: SidebarProps) {
                   />
                 ) : (
                   <span>
-                    {(userData?.user_email?.split('@')[0]?.charAt(0) || 'U').toUpperCase()}
+                    {isGuest ? 'G' : (userData?.user_email?.split('@')[0]?.charAt(0) || 'U').toUpperCase()}
                   </span>
                 )}
               </div>
@@ -203,10 +206,10 @@ export default function Sidebar({ currentPage, userData }: SidebarProps) {
                 <>
                   <div className="flex-1 text-left min-w-0">
                     <div className="font-medium text-gray-900 truncate">
-                      {userData?.user_email?.split('@')[0] || 'User'}
+                      {isGuest ? 'Guest' : userData?.user_email?.split('@')[0] || 'User'}
                     </div>
                     <div className="text-xs text-gray-500 truncate">
-                      {userData?.user_email || 'Loading...'}
+                      {isGuest ? 'Not saved to an account' : userData?.user_email || 'Loading...'}
                     </div>
                   </div>
                   
@@ -218,14 +221,25 @@ export default function Sidebar({ currentPage, userData }: SidebarProps) {
             {profileDropdownOpen && !isCollapsed && (
               <div className="absolute bottom-full left-0 mb-2 w-56 bg-white border border-gray-200 rounded-lg shadow-lg z-50">
                 <div className="py-1">
-                  <Link
-                    href="/account"
-                    onClick={() => setProfileDropdownOpen(false)}
-                    className="flex items-center gap-3 w-full px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
-                  >
-                    <Settings className="w-4 h-4" />
-                    Account Settings
-                  </Link>
+                  {isGuest ? (
+                    <Link
+                      href="/?signup=1"
+                      onClick={() => setProfileDropdownOpen(false)}
+                      className="flex items-center gap-3 w-full px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
+                    >
+                      <Settings className="w-4 h-4" />
+                      Sign up to save your work
+                    </Link>
+                  ) : (
+                    <Link
+                      href="/account"
+                      onClick={() => setProfileDropdownOpen(false)}
+                      className="flex items-center gap-3 w-full px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
+                    >
+                      <Settings className="w-4 h-4" />
+                      Account Settings
+                    </Link>
+                  )}
                   <div className="my-1 border-t border-gray-100" />
                   <button
                     onClick={(e) => {
@@ -235,7 +249,7 @@ export default function Sidebar({ currentPage, userData }: SidebarProps) {
                     className="flex items-center gap-3 w-full px-4 py-2 text-sm text-red-600 hover:bg-red-50"
                   >
                     <LogOut className="w-4 h-4" />
-                    Sign out
+                    {isGuest ? 'End guest session' : 'Sign out'}
                   </button>
                 </div>
               </div>

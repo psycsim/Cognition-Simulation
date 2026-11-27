@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { BarChart3, ChevronDown, GitCompare, SlidersHorizontal } from "lucide-react";
 import { useAuth } from "../hooks/useAuth";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
 import AppLayout from "../components/layout/AppLayout";
 import SubHeader from "../components/layout/SubHeader";
 import AuthLoading from "../components/auth-loading";
@@ -77,7 +77,7 @@ export default function AnalysisPage() {
   }, [isLoading, isAuthenticated, router]);
 
   const getUserData = async (userId: string) => {
-    const { data, error } = await supabase
+    const { data, error } = await db
       .from("user_emails")
       .select("user_email, user_id, pic_url")
       .eq("user_id", userId)

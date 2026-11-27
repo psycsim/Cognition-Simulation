@@ -3,6 +3,7 @@
 import React from "react";
 import Sidebar from "./Sidebar";
 import AppHeader from "./AppHeader";
+import GuestModeLayer from "../GuestMode";
 
 interface UserData {
   user_email: string;
@@ -22,6 +23,7 @@ export default function AppLayout({ currentPage, headerTitle, userData, children
     <div className="flex h-screen bg-gray-50">
       <Sidebar currentPage={currentPage} userData={userData} />
       <div className="flex-1 flex flex-col">
+        <GuestModeLayer />
         {children}
       </div>
     </div>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchCredits, type CreditsInfo } from "../utils/credits";
+import { isGuestSession } from "../utils/guest";
 
 /**
  * Loads the signed-in user's credit balance from the backend.
@@ -18,7 +19,11 @@ export function useCredits(enabled: boolean = true) {
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    // Guests have no balance; their run allowance comes from /api/guest/quota.
+    if (!enabled || isGuestSession()) {
+      setLoading(false);
+      return;
+    }
     void refresh();
     const onFocus = () => void refresh();
     window.addEventListener("focus", onFocus);

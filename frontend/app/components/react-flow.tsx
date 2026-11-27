@@ -33,6 +33,7 @@ import {
   personaCounts,
   redistributeProportions,
 } from '../utils/stepGraph'
+import { userStorage } from "../utils/guest";
 
 const nodeTypes = {
   custom: CustomNode as any,
@@ -384,7 +385,7 @@ const ReactFlowComponent = forwardRef<ReactFlowRef, ReactFlowAppProps>(({ onFlow
       setSelectedNodeId(null)
       setLastEditedNodeId(null)
       setViewport({ x: 0, y: 0, zoom: 1 })
-      localStorage.removeItem(flowKey)
+      userStorage().removeItem(flowKey)
       setHistory([])
       setHistoryIndex(-1)
       historyIndexRef.current = -1
@@ -423,7 +424,7 @@ const ReactFlowComponent = forwardRef<ReactFlowRef, ReactFlowAppProps>(({ onFlow
   const saveFlowToStorage = useCallback(() => {
     if (reactFlowInstance.current) {
       const flow = reactFlowInstance.current.toObject()
-      localStorage.setItem(flowKey, JSON.stringify(flow))
+      userStorage().setItem(flowKey, JSON.stringify(flow))
     }
   }, [])
 
@@ -431,7 +432,7 @@ const ReactFlowComponent = forwardRef<ReactFlowRef, ReactFlowAppProps>(({ onFlow
   const loadFlowFromStorage = useCallback(() => {
     const restoreFlow = async () => {
       try {
-        const flowData = localStorage.getItem(flowKey)
+        const flowData = userStorage().getItem(flowKey)
         if (flowData) {
           const flow = JSON.parse(flowData)
           if (flow) {

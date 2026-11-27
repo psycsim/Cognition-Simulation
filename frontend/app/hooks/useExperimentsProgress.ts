@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useCallback } from "react";
-import { supabase } from "../utils/supabase";
+import { db } from "../utils/db";
 
 export interface ExperimentProgressUpdate {
   progress: number;
@@ -76,7 +76,7 @@ export function useExperimentsProgress(
 
     if (experimentIds.length === 1) {
       const experimentId = experimentIds[0];
-      const channel = supabase
+      const channel = db
         .channel(`experiment-${experimentId}-${channelSuffix}`)
         .on(
           "postgres_changes",
@@ -99,13 +99,13 @@ export function useExperimentsProgress(
         .subscribe();
 
       return () => {
-        supabase.removeChannel(channel);
+        db.removeChannel(channel);
       };
     }
 
     // Multiple experiments: use in filter (max 100 values per Supabase docs)
     const ids = experimentIds.slice(0, 100);
-    const channel = supabase
+    const channel = db
       .channel(`experiments-${ids[0]}-${channelSuffix}`)
       .on(
         "postgres_changes",
@@ -132,7 +132,7 @@ export function useExperimentsProgress(
       .subscribe();
 
     return () => {
-      supabase.removeChannel(channel);
+      db.removeChannel(channel);
     };
   }, [experimentIds.join(","), userId, stableOnProgress]);
 }
