@@ -75,6 +75,8 @@ referencing that study's own measures).
 | `get_persona_generation_user_prompt(attributes_text)` | `evaluate.py` → `generate_persona_from_attributes()` |
 | `get_evaluation_step_prompt(measures, step_label, step_instructions, step_measures_list)` | `evaluate.py` → `build_step_prefix()` |
 | `get_evaluation_user_prompt(step_output)` | `evaluate.py` → `process_row()` |
+| `get_evaluation_rubric_prompt(step_sections)` | `evaluate.py` → `build_rubric_prefix()` |
+| `get_evaluation_request_prompt(step_label, step_measures_list, step_output)` | `evaluate.py` → `process_row()` |
 | `get_parse_pdf_user_prompt(filename)` | `app.py` → `ParsePDF` |
 
 ### `get_generate_steps_user_prompt`
@@ -133,14 +135,19 @@ cached tokens even for an identical 27k-token prompt sent repeatedly (checked
 | Cache | Holds | Read by |
 | --- | --- | --- |
 | One per simulation run | `PARTICIPANT_SYSTEM_PROMPT` + the study introduction turn | every step of every persona |
-| One per evaluated step | `EVALUATION_SYSTEM_PROMPT` + `get_evaluation_step_prompt(...)` | every persona's evaluation for that step |
+| One per evaluation run | `EVALUATION_SYSTEM_PROMPT` + `get_evaluation_rubric_prompt(...)` (every scored step's measures) | every evaluation request in the run |
 
 Cached tokens are billed at a tenth of the input rate. A cache costs one write
 (billed as ordinary input) plus storage per token-hour, so it is only created
 when the prefix is at least 1,024 tokens (Gemini's minimum) and at least two
 requests will read it, and it is deleted as soon as the run or evaluation is
-done. A short study introduction or a step with few measures simply runs
-uncached. `utils/pricing.py` bills cached reads, the write and the storage.
+done. A short study introduction simply runs uncached. Evaluation has two
+layouts: when the run's whole rubric is cached, each request is that rubric
+plus a turn naming the step and carrying the response
+(`get_evaluation_request_prompt`); when the rubric is too short to cache, each
+request carries only its own step's measures (`get_evaluation_step_prompt`)
+followed by the response (`get_evaluation_user_prompt`), so an uncached run
+never pays for the other steps' measures. `utils/pricing.py` bills cached reads, the write and the storage.
 
 `invoke_structured(..., cache=...)` always takes the full message list. It
 sends only the part after the cache when the messages really start with what
@@ -164,12 +171,20 @@ its hit rate (`Run ... cache hits: ...`).
 Injects `attributes_text` (demographics as name/value lines) and asks for a 3-4
 sentence third-person persona description. Used when a sample row has no persona.
 
-### `get_evaluation_step_prompt` and `get_evaluation_user_prompt`
+### The evaluation prompts
 
-The step turn injects the step's measures (titles, definitions, ranges and
-value anchors), the step title and instructions, and the numbered measure
-list; it is the same for every persona and sits in the step's cache. The user
-turn after it carries the response being scored.
+**Cached layout** (the run's rubric reaches Gemini's 1,024-token minimum):
+`get_evaluation_rubric_prompt` sets out every scored step's title,
+instructions and measures (definitions, ranges and value anchors) once, and
+sits in the run's cache with the system prompt. Each request then adds
+`get_evaluation_request_prompt`: the step to score, its numbered measure list
+in the order scores come back, and the response. Because a measure title can
+appear under several steps, the request tells the rater to use that step's
+definitions.
+
+**Uncached layout**: `get_evaluation_step_prompt` carries only the step's own
+measures, title, instructions and measure list, and `get_evaluation_user_prompt`
+follows with the response.
 
 ### `get_parse_pdf_user_prompt`
 

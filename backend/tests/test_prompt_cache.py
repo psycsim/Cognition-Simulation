@@ -172,29 +172,29 @@ class RunCacheTests(unittest.TestCase):
         self.assertEqual(sum(t["prompt_tokens"] for t in tokens_ls), 100 * 10 + 2000)
         self.assertEqual(sum(t.get("cache_storage_token_seconds", 0) for t in tokens_ls), 5000.0)
 
-    def test_evaluation_caches_steps_reached_by_several_personas(self):
+    def _evaluate(self, cache_created):
         measure = {"title": "Clarity", "description": "Is it clear", "range": "1-5"}
         steps = [
             {"id": "a", "label": "Common", "instructions": "Do A", "measures": [measure]},
-            {"id": "b", "label": "Rare", "instructions": "Do B", "measures": [measure]},
+            {"id": "b", "label": "Rare", "instructions": "Do B",
+             "measures": [{**measure, "description": "Is B clear"}]},
+            {"id": "m", "label": "Scale", "kind": "measure", "instructions": "Rate",
+             "measures": [{"title": "Scale", "items": ["Q1"]}]},
         ]
         df = pd.DataFrame({
             "persona": ["p1", "p2", "p3"],
             "Common": ["x", "y", "z"],
             "Rare": ["w", "", ""],
         })
-        created = {}
+        created = []
+        requests = []
 
         def fake_create(model_name, prefix, expected_uses):
-            label = "Common" if "Step Title: Common" in prefix[1].content else "Rare"
-            created[label] = expected_uses
-            return _cache(prefix, name=f"cachedContents/{label}")
-
-        seen = []
+            created.append((prefix, expected_uses))
+            return _cache(prefix, name="cachedContents/run") if cache_created else None
 
         def fake_invoke(model_name, schema, messages, temperature=0.0, cache=None):
-            seen.append(cache.name if cache else None)
-            self.assertEqual(len(messages), 3)
+            requests.append((cache.name if cache else None, [m.content for m in messages]))
             return EvaluationMetrics(metric=["Clarity"], score=[3]), {
                 "input_tokens": 100, "output_tokens": 5, "total_tokens": 105, "cached_tokens": 0}
 
@@ -204,11 +204,43 @@ class RunCacheTests(unittest.TestCase):
                 mock.patch.object(evaluate, "invoke_structured", side_effect=fake_invoke), \
                 mock.patch.object(evaluate, "dataframe_to_excel", return_value="out.xlsx"):
             _fn, tokens_ls = evaluate.evaluate(df, "gemini", steps)
+        return created, requests, tokens_ls
 
-        self.assertEqual(created, {"Common": 3})   # "Rare" was reached by one persona only
-        self.assertEqual(sorted(seen, key=str), [None] + ["cachedContents/Common"] * 3)
+    def test_evaluation_caches_the_whole_rubric_once(self):
+        created, requests, tokens_ls = self._evaluate(cache_created=True)
+
+        self.assertEqual(len(created), 1)
+        prefix, uses = created[0]
+        self.assertEqual(uses, 4)    # 3 responses to Common + 1 to Rare
+        rubric = prefix[1].content
+        self.assertIn("## Step: Common", rubric)
+        self.assertIn("## Step: Rare", rubric)
+        self.assertIn("Is B clear", rubric)
+        self.assertNotIn("## Step: Scale", rubric)   # the persona answers scales itself
+
+        self.assertEqual(len(requests), 4)
+        for cache_name, contents in requests:
+            self.assertEqual(cache_name, "cachedContents/run")
+            self.assertEqual(contents[:2], [m.content for m in prefix])
+            self.assertEqual(len(contents), 3)
+        self.assertTrue(any(c[2].startswith("Step to evaluate: Rare") and "Output/Response: w" in c[2]
+                            for _, c in requests))
         self.assertEqual(sum(t["gemini_prompt_tokens"] for t in tokens_ls), 100 * 4 + 1500)
+        self.assertEqual(sum(t.get("cache_storage_token_seconds", 0) for t in tokens_ls), 100.0)
 
+    def test_short_rubric_keeps_the_per_step_layout(self):
+        _created, requests, tokens_ls = self._evaluate(cache_created=False)
+
+        self.assertEqual(len(requests), 4)
+        for cache_name, contents in requests:
+            self.assertIsNone(cache_name)
+            # Only the step's own measures are sent, never the other steps'.
+            self.assertNotIn("## Step:", contents[1])
+            self.assertTrue(contents[2].startswith("Output/Response:"))
+        rare = [c for _, c in requests if "Step Title: Rare" in c[1]]
+        self.assertEqual(len(rare), 1)
+        self.assertIn("Is B clear", rare[0][1])
+        self.assertEqual(sum(t["gemini_prompt_tokens"] for t in tokens_ls), 100 * 4)
 
 if __name__ == "__main__":
     unittest.main()

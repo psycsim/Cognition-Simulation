@@ -26,6 +26,8 @@ from .prompts import (
     EVALUATION_SYSTEM_PROMPT,
     get_evaluation_step_prompt,
     get_evaluation_user_prompt,
+    get_evaluation_rubric_prompt,
+    get_evaluation_request_prompt,
     parse_range
 )
 
@@ -199,14 +201,8 @@ def dataframe_to_excel(df_response, df_gemini, steps=None, summary_spec=None):
     return fn
 
 
-def build_step_prefix(step_label, step):
-    """
-    The messages every evaluation of one step starts with.
-
-    The rubric and the step's measures are the same for every persona scored
-    on the step, so they lead the request and the run stores them once as a
-    prompt cache; only the persona's response follows.
-    """
+def _format_measures(step):
+    """A step's measures as the rater sees them: definition, range, anchors."""
     measures = ""
     for measure in step.get('measures', []):
         min_val, max_val = parse_range(measure['range'])
@@ -220,16 +216,53 @@ def build_step_prefix(step_label, step):
                 measures += f"  - {desiredValue['label']}: Use value {desiredValue['value']} as an anchor point for this quality level\n"
         else:
             measures += f"**Scoring:** Use the full range from {min_val} to {max_val} based on quality\n"
+    return measures
 
-    step_measures_list = ""
-    for idx, measure in enumerate(step.get('measures', [])):
-        step_measures_list += f"{idx + 1}. {measure['title']}\n"
 
+def _format_measures_list(step):
+    """The step's measure titles, numbered in the order scores come back."""
+    return "".join(
+        f"{idx + 1}. {measure['title']}\n" for idx, measure in enumerate(step.get('measures', []))
+    )
+
+
+def build_step_prefix(step_label, step):
+    """
+    The messages an uncached evaluation of one step starts with: the rubric
+    and that step's measures only. The response follows in its own turn.
+    """
     return [
         SystemMessage(content=EVALUATION_SYSTEM_PROMPT),
         HumanMessage(content=get_evaluation_step_prompt(
-            measures, step_label, step.get('instructions', ''), step_measures_list
+            _format_measures(step), step_label, step.get('instructions', ''),
+            _format_measures_list(step),
         )),
+    ]
+
+
+def _scored_steps(steps):
+    """(label, step) for each step whose responses the rater scores."""
+    scored = []
+    for step_idx, step in enumerate(steps or []):
+        if is_measure_step(step) or not step.get('measures'):
+            continue
+        scored.append((step.get('label', f'Step_{step_idx + 1}'), step))
+    return scored
+
+
+def build_rubric_prefix(steps):
+    """
+    The messages every evaluation in a run starts with when the run's
+    evaluation is cached as a whole: the rubric and every scored step's
+    measures. Each request then only names its step and carries the response.
+    """
+    sections = [
+        (label, step.get('instructions', ''), _format_measures(step))
+        for label, step in _scored_steps(steps)
+    ]
+    return [
+        SystemMessage(content=EVALUATION_SYSTEM_PROMPT),
+        HumanMessage(content=get_evaluation_rubric_prompt(sections)),
     ]
 
 
@@ -243,7 +276,7 @@ def _is_blank(value):
 
 
 def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scale_answers=None,
-                step_caches=None):
+                rubric_cache=None, rubric_prefix=None):
     """
     Processes a single row by evaluating responses using Gemini model.
     
@@ -257,8 +290,12 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
             measure nodes it passed through, keyed "{step_label}_{item}".
             Those are taken as given - the evaluator rates what a persona
             produced, never the persona itself.
-        step_caches (dict, optional): Step label -> PromptCache of that
-            step's prefix (build_step_prefix). Steps without one go uncached.
+        rubric_cache (PromptCache, optional): The run's cache of
+            rubric_prefix. When given, each request is rubric_prefix plus a
+            turn naming the step; otherwise each request carries only its own
+            step's measures (build_step_prefix) and goes uncached.
+        rubric_prefix (list, optional): build_rubric_prefix(steps), the
+            messages rubric_cache holds.
 
     Returns:
         tuple: Contains:
@@ -267,7 +304,6 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
     """
 
     scale_answers = scale_answers or {}
-    step_caches = step_caches or {}
     row_scores = {}
     all_token_usage = {
         'gemini_prompt_tokens': 0,
@@ -322,17 +358,21 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
         elif current_step is not None and not is_blank:
             current_measures = current_step.get('measures', [])
 
-            # The rubric and the step's measures lead; the response comes last
-            # in a turn of its own, so the lead can be served from the step's
-            # cache.
-            messages = build_step_prefix(step_label, current_step) + [
-                HumanMessage(content=get_evaluation_user_prompt(step_output)),
-            ]
+            if rubric_cache is not None and rubric_prefix:
+                # Every step's measures are already in the run's cache; this
+                # request only names the step and carries the response.
+                messages = rubric_prefix + [HumanMessage(content=get_evaluation_request_prompt(
+                    step_label, _format_measures_list(current_step), step_output
+                ))]
+            else:
+                messages = build_step_prefix(step_label, current_step) + [
+                    HumanMessage(content=get_evaluation_user_prompt(step_output)),
+                ]
 
             try:
                 parsed, usage = invoke_structured(
                     model_name, EvaluationMetrics, messages, temperature=1.0,
-                    cache=step_caches.get(step_label),
+                    cache=rubric_cache,
                 )
 
                 # Track token usage
@@ -370,38 +410,26 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
 
     return row_scores, None, all_token_usage
 
-def _create_step_caches(df, steps, model_name):
+def _create_rubric_cache(df, steps, model_name):
     """
-    Cache each scored step's prefix, keyed by step label.
+    Cache the run's whole rubric when it pays.
 
-    Only steps with measures to score (not scales, which the persona answered
-    itself) and reached by at least two personas are worth a cache; the rest,
-    and any step whose prefix is too short to cache, are left out and their
-    requests go uncached. Caches are created in parallel, as each is one call.
+    Returns (cache, prefix). The cache is None - and evaluation keeps the
+    per-step layout, which sends less - when fewer than two responses are to
+    be scored or the rubric is under Gemini's minimum cache size.
     """
-    candidates = []
-    for step_idx, step in enumerate(steps or []):
-        step_label = step.get('label', f'Step_{step_idx + 1}')
-        if is_measure_step(step) or not step.get('measures') or step_label not in df.columns:
-            continue
-        uses = int(sum(not _is_blank(value) for value in df[step_label]))
-        if uses >= 2:
-            candidates.append((step_label, step, uses))
-
-    if not candidates:
-        return {}
-
-    def create(candidate):
-        step_label, step, uses = candidate
-        try:
-            return step_label, create_prompt_cache(model_name, build_step_prefix(step_label, step), uses)
-        except Exception:
-            # A malformed measure is reported per row by process_row; it must
-            # not stop the other steps from being cached.
-            return step_label, None
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(candidates))) as executor:
-        return {label: cache for label, cache in executor.map(create, candidates) if cache is not None}
+    uses = 0
+    for label, _step in _scored_steps(steps):
+        if label in df.columns:
+            uses += int(sum(not _is_blank(value) for value in df[label]))
+    if uses < 2:
+        return None, None
+    try:
+        prefix = build_rubric_prefix(steps)
+    except Exception:
+        # A malformed measure is reported per row by process_row.
+        return None, None
+    return create_prompt_cache(model_name, prefix, expected_uses=uses), prefix
 
 
 def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=None,
@@ -480,9 +508,9 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
     results_gpt4 = []
     tokens_ls = []
 
-    # One prompt cache per scored step, holding the rubric and that step's
-    # measures, for steps enough personas reached to make it pay.
-    step_caches = _create_step_caches(df, steps, model_name)
+    # One prompt cache for the run, holding the rubric and every scored
+    # step's measures, when it is long enough to cache.
+    rubric_cache, rubric_prefix = _create_rubric_cache(df, steps, model_name)
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -490,7 +518,7 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
                 executor.submit(
                     process_row, idx, df.iloc[idx], steps, model_name, progress_callback,
                     (scale_answers or [])[idx] if scale_answers and idx < len(scale_answers) else None,
-                    step_caches,
+                    rubric_cache, rubric_prefix,
                 ): idx
                 for idx in range(df.shape[0])
             }
@@ -507,22 +535,18 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
                 except Exception:
                     pass
     finally:
-        # The caches' own write and storage are billed on top of the requests
-        # that read them, so they are reported as one more usage entry.
-        cache_entry = {
-            'gemini_prompt_tokens': 0,
+        cache_cost = delete_prompt_cache(rubric_cache)
+
+    # The cache's own write and storage are billed on top of the requests
+    # that read it, so they are reported as one more usage entry.
+    if rubric_cache is not None:
+        tokens_ls.append({
+            'gemini_prompt_tokens': cache_cost['write_tokens'],
             'gemini_response_tokens': 0,
-            'gemini_total_tokens': 0,
+            'gemini_total_tokens': cache_cost['write_tokens'],
             'gemini_cached_tokens': 0,
-            'cache_storage_token_seconds': 0.0,
-        }
-        for cache in step_caches.values():
-            cost = delete_prompt_cache(cache)
-            cache_entry['gemini_prompt_tokens'] += cost['write_tokens']
-            cache_entry['gemini_total_tokens'] += cost['write_tokens']
-            cache_entry['cache_storage_token_seconds'] += cost['storage_token_seconds']
-        if step_caches:
-            tokens_ls.append(cache_entry)
+            'cache_storage_token_seconds': cache_cost['storage_token_seconds'],
+        })
 
     # Convert results to DataFrames
 

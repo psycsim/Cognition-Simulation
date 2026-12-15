@@ -594,6 +594,61 @@ def get_evaluation_user_prompt(step_output: str) -> str:
 Please evaluate this response against the measures defined for this step. Provide scores that accurately reflect the quality of the response relative to the step instructions and measure criteria. Use the full range of scores available - do not default to middle values."""
 
 
+def get_evaluation_rubric_prompt(step_sections: list) -> str:
+    """
+    Generate the turn that sets out the measures of every scored step.
+
+    Used when a run's evaluation is cached as a whole: this turn, after
+    EVALUATION_SYSTEM_PROMPT, is the same for every evaluation in the run, so
+    the two together are stored once and each request only names the step and
+    carries the response (get_evaluation_request_prompt).
+
+    Args:
+        step_sections: (step_label, step_instructions, measures) per scored
+            step, in study order; measures as formatted for
+            get_evaluation_step_prompt
+
+    Returns:
+        str: The rubric turn
+    """
+    blocks = [
+        f"## Step: {label}\n\nStep Instructions: {instructions}\n\nMeasures for this step:\n{measures}"
+        for label, instructions, measures in step_sections
+    ]
+    return (
+        "# Measures used for evaluation\n"
+        "These are the measures for every step of this study. Each request names "
+        "one step and lists the measures to score for it. Score only those, using "
+        "that step's definitions, ranges and reference points below - a measure "
+        "title can appear under more than one step with different definitions.\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
+def get_evaluation_request_prompt(step_label: str, step_measures_list: str,
+                                  step_output: str) -> str:
+    """
+    Generate the turn that asks for one response to be scored, when the
+    measures were set out up front by get_evaluation_rubric_prompt.
+
+    Args:
+        step_label: Title/label of the step being evaluated
+        step_measures_list: Numbered list of that step's measures, in the
+            order the scores must come back
+        step_output: The actual response/output for that step
+
+    Returns:
+        str: The request turn
+    """
+    return f"""Step to evaluate: {step_label}
+
+Measures to use for evaluation (score them in this order, using the definitions given for step "{step_label}"):
+{step_measures_list}
+Output/Response: {step_output}
+
+Please evaluate this response against the measures defined for this step. Provide scores that accurately reflect the quality of the response relative to the step instructions and measure criteria. Use the full range of scores available - do not default to middle values."""
+
+
 # User prompt for extracting studies from a PDF (from app.py - ParsePDF)
 def get_parse_pdf_user_prompt(filename: str = '') -> str:
     """
