@@ -7,9 +7,7 @@ utils/prompts.py alongside every other prompt in the backend.
 """
 
 import pandas as pd
-import json
 import concurrent.futures
-import random
 
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
@@ -21,9 +19,8 @@ from .llm import (
     EvaluationMetrics,
 )
 from .graph import assign_persona_paths, is_measure_step, measure_items
-from .personas import personas
 from .prompts import (
-    PARTICIPANT_SYSTEM_PROMPT,
+    resolve_prompts,
     format_anchor_points,
     get_study_introduction_turn,
     get_persona_block,
@@ -146,15 +143,20 @@ def persona_dict_to_string(persona):
     return str(persona)
 
 
-def build_shared_prefix(system_prompt, study_introduction=""):
+def build_shared_prefix(system_prompt, study_introduction="", prompts=None):
     """
     The messages every persona's conversation in a run starts with.
 
     They are identical across personas, so the run stores them once as an
     explicit prompt cache and each request reads them at the cached rate.
+
+    `prompts` is the run's resolve_prompts() result; None means the defaults.
     """
+    prompts = prompts or resolve_prompts()
     prefix = [SystemMessage(content=system_prompt)]
-    intro_turn = get_study_introduction_turn(study_introduction)
+    intro_turn = get_study_introduction_turn(
+        study_introduction, prompts['study_introduction_turn']
+    )
     if intro_turn:
         prefix.append(HumanMessage(content=intro_turn))
     return prefix
@@ -162,7 +164,7 @@ def build_shared_prefix(system_prompt, study_introduction=""):
 
 def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, persona,
                           path_step_ids=None, steps_by_id=None, study_introduction="",
-                          prompt_cache=None):
+                          prompt_cache=None, prompts=None):
     """
     Run one persona through its path as a single multi-turn conversation.
 
@@ -190,6 +192,8 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
             once at the top of the conversation
         prompt_cache (PromptCache, optional): The run's cache of the shared
             prefix, from create_prompt_cache. None sends requests uncached.
+        prompts (dict, optional): The run's turn templates, from
+            resolve_prompts. None uses the defaults.
 
     Returns:
         tuple: (row_data, tokens_dict) where:
@@ -219,8 +223,9 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
     # prompt and study introduction), then the persona leads the first step's
     # user turn; after that each step adds one user turn and its answer one
     # model turn.
-    conversation = build_shared_prefix(system_prompt, study_introduction)
-    opening = get_persona_block(persona_str)
+    prompts = prompts or resolve_prompts()
+    conversation = build_shared_prefix(system_prompt, study_introduction, prompts)
+    opening = get_persona_block(persona_str, prompts['persona_turn'])
 
     # Initialize token usage tracking
     tokens_dict = {
@@ -296,7 +301,10 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
             remember(summary)
             continue
 
-        parsed = ask(get_step_turn(col_name, instructions), BaseResponse, temperature)
+        parsed = ask(
+            get_step_turn(col_name, instructions, prompts['step_turn']),
+            BaseResponse, temperature,
+        )
 
         if parsed is not None:
             response = parsed.response
@@ -342,8 +350,11 @@ def baseline_prompt(prompt, model_name, sample=None, progress_callback=None,
             - final_df (pd.DataFrame): DataFrame containing all processed responses
             - tokens_ls (list): List of token usage dictionaries for each row
     """
-    # System-level instructions for the AI model, shared by steps and scales
-    system_prompt = PARTICIPANT_SYSTEM_PROMPT
+    # The experiment's own prompts where the researcher rewrote them, the
+    # defaults everywhere else. The system prompt is shared by steps and
+    # scales, and is the same for every request of the run.
+    prompts = resolve_prompts(prompt.get('prompts'))
+    system_prompt = prompts['participant_system']
 
     seed = prompt['seed']
     iterations = prompt['iters']
@@ -426,7 +437,7 @@ def baseline_prompt(prompt, model_name, sample=None, progress_callback=None,
     total_requests = sum(len(persona_paths.get(i, [])) for i in range(iterations))
     prompt_cache = create_prompt_cache(
         model_name,
-        build_shared_prefix(system_prompt, study_introduction),
+        build_shared_prefix(system_prompt, study_introduction, prompts),
         expected_uses=total_requests,
     )
 
@@ -439,7 +450,7 @@ def baseline_prompt(prompt, model_name, sample=None, progress_callback=None,
                 executor.submit(
                     process_row_with_chat, row_idx, df, prompt, model_name, system_prompt,
                     selected_personas[row_idx], persona_paths.get(row_idx, []), step_lookup,
-                    study_introduction, prompt_cache
+                    study_introduction, prompt_cache, prompts
                 ): row_idx
                 for row_idx in range(df.shape[0])
             }

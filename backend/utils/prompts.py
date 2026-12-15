@@ -362,7 +362,36 @@ def get_generate_steps_user_prompt(user_prompt: str, title: str = '', introducti
 # an explicit prompt cache (utils.llm.create_prompt_cache) when they are long
 # enough, and every request reads them at the cached rate.
 
-def get_study_introduction_turn(study_introduction: str = "") -> str:
+# The three participant turns researchers can rewrite from the simulation page.
+# Each is a template: {{name}} placeholders are filled in by render_template,
+# and any other text - braces included - is sent as written.
+
+STUDY_INTRODUCTION_TURN_TEMPLATE = """STUDY INTRODUCTION
+This is the introduction you were given at the start of the study. Every step refers back to it:
+{{study_introduction}}"""
+
+PERSONA_TURN_TEMPLATE = """YOUR PERSONA
+You are {{persona}}. You are taking part in a psychology study on cognitive processes, and you answer every step of it as this person."""
+
+STEP_TURN_TEMPLATE = """CURRENT STEP: {{step_title}}
+{{step_instructions}}"""
+
+
+def render_template(template: str, **values) -> str:
+    """
+    Fill a prompt template's {{name}} placeholders.
+
+    Only the names passed in are replaced, so a placeholder the caller does
+    not supply, and any other braces, reach the model exactly as written.
+    """
+    text = template
+    for name, value in values.items():
+        text = text.replace("{{" + name + "}}", str(value))
+    return text
+
+
+def get_study_introduction_turn(study_introduction: str = "",
+                                template: str = STUDY_INTRODUCTION_TURN_TEMPLATE) -> str:
     """
     Build the user turn that gives the participant the study introduction.
 
@@ -375,21 +404,18 @@ def get_study_introduction_turn(study_introduction: str = "") -> str:
             the researcher's setup - the scenario, task or brief the steps
             refer back to - so without it the steps ask about material the
             participant was never given.
+        template: The turn's template (STUDY_INTRODUCTION_TURN_TEMPLATE or
+            the experiment's own version of it)
 
     Returns:
         str: The introduction turn, or "" when there is no introduction
     """
     if not (study_introduction and study_introduction.strip()):
         return ""
-    return (
-        f"STUDY INTRODUCTION\n"
-        f"This is the introduction you were given at the start of the study. "
-        f"Every step refers back to it:\n"
-        f"{study_introduction.strip()}"
-    )
+    return render_template(template, study_introduction=study_introduction.strip())
 
 
-def get_persona_block(persona_str: str) -> str:
+def get_persona_block(persona_str: str, template: str = PERSONA_TURN_TEMPLATE) -> str:
     """
     Build the block that tells the model who it is.
 
@@ -397,18 +423,16 @@ def get_persona_block(persona_str: str) -> str:
 
     Args:
         persona_str: String representation of the persona
+        template: The block's template (PERSONA_TURN_TEMPLATE or the
+            experiment's own version of it)
 
     Returns:
         str: The persona block, ending in a blank line
     """
-    return (
-        f"YOUR PERSONA\n"
-        f"You are {persona_str}. You are taking part in a psychology study on "
-        f"cognitive processes, and you answer every step of it as this person.\n\n"
-    )
+    return render_template(template, persona=persona_str).rstrip() + "\n\n"
 
 
-def get_step_turn(col_name: str, instructions: str) -> str:
+def get_step_turn(col_name: str, instructions: str, template: str = STEP_TURN_TEMPLATE) -> str:
     """
     Build the user turn that sets one step.
 
@@ -419,11 +443,13 @@ def get_step_turn(col_name: str, instructions: str) -> str:
     Args:
         col_name: Name of the current column/step
         instructions: Instructions for this step
+        template: The turn's template (STEP_TURN_TEMPLATE or the
+            experiment's own version of it)
 
     Returns:
         str: The step turn
     """
-    return f"CURRENT STEP: {str.upper(col_name)}\n{instructions}"
+    return render_template(template, step_title=col_name, step_instructions=instructions)
 
 
 def parse_range(range_str, default=(0.0, 10.0)):
@@ -518,32 +544,6 @@ def get_scale_turn(
     )
 
     return block
-
-
-# User prompt for persona generation (from utils/evaluate.py - generate_persona_from_attributes)
-def get_persona_generation_user_prompt(attributes_text: str) -> str:
-    """
-    Generate the user prompt for persona generation from attributes.
-    
-    Args:
-        attributes_text: Formatted string containing attribute information
-    
-    Returns:
-        str: Formatted user prompt for persona generation
-    """
-    return f"""Based on the following demographic and attribute information, create a detailed persona description that captures the personality, background, and characteristics of this individual.
-
-Attributes:
-{attributes_text}
-
-Please create a persona that:
-1. Is 3-4 sentences long
-2. Captures the key demographic and lifestyle characteristics
-3. Reflects the person's likely personality traits based on their attributes
-4. Is written in third person
-5. Sounds natural and human-like
-
-Respond with ONLY the persona description, no additional text or formatting."""
 
 
 # User prompt for evaluation (from utils/evaluate.py - process_row)
@@ -672,3 +672,121 @@ def get_parse_pdf_user_prompt(filename: str = '') -> str:
 
     return prompt
 
+
+
+# ============================================================================
+# EDITABLE PROMPTS
+# ============================================================================
+#
+# The prompts a researcher can see and rewrite for one experiment, from the
+# simulation page (GET /api/prompts serves this list to prefill the editor).
+# An experiment stores only the ones it changed, under experiment_data.prompts
+# keyed by the ids below; resolve_prompts fills in the rest from the defaults.
+#
+# The questionnaire turn and the evaluator's per-request turns are not here:
+# they carry the structure the answers are parsed back out of.
+
+# A pasted-in prompt longer than this is cut off. It is far above any real
+# prompt and keeps one request from becoming a very expensive one.
+MAX_PROMPT_CHARS = 20000
+
+EDITABLE_PROMPTS = [
+    {
+        "id": "participant_system",
+        "group": "participant",
+        "role": "system",
+        "label": "Participant system prompt",
+        "description": (
+            "Sets up the model as one participant. Sent at the start of every "
+            "persona's conversation and applies to every step."
+        ),
+        "default": PARTICIPANT_SYSTEM_PROMPT,
+        "variables": [],
+    },
+    {
+        "id": "study_introduction_turn",
+        "group": "participant",
+        "role": "user",
+        "label": "Study introduction",
+        "description": (
+            "The first user message, sent before the persona. Left out "
+            "entirely when the study has no introduction."
+        ),
+        "default": STUDY_INTRODUCTION_TURN_TEMPLATE,
+        "variables": [
+            {"name": "study_introduction", "description": "The study introduction you wrote", "required": True},
+        ],
+    },
+    {
+        "id": "persona_turn",
+        "group": "participant",
+        "role": "user",
+        "label": "Persona",
+        "description": (
+            "Tells the model who it is. Sent once, at the top of the first "
+            "step's message."
+        ),
+        "default": PERSONA_TURN_TEMPLATE,
+        "variables": [
+            {"name": "persona", "description": "The persona's attributes, e.g. \"a person with Age: 42, Gender: Female\"", "required": True},
+        ],
+    },
+    {
+        "id": "step_turn",
+        "group": "participant",
+        "role": "user",
+        "label": "Step",
+        "description": (
+            "Sent for each step on the persona's path. The model's answer to "
+            "it is the response recorded for that step."
+        ),
+        "default": STEP_TURN_TEMPLATE,
+        "variables": [
+            {"name": "step_title", "description": "The step's title", "required": False},
+            {"name": "step_instructions", "description": "The step's instructions", "required": True},
+        ],
+    },
+    {
+        "id": "evaluation_system",
+        "group": "evaluator",
+        "role": "system",
+        "label": "Evaluator system prompt",
+        "description": (
+            "Instructs the rater that scores each response against the step's "
+            "measures. The measures and the response follow in user messages."
+        ),
+        "default": EVALUATION_SYSTEM_PROMPT,
+        "variables": [],
+    },
+]
+
+DEFAULT_PROMPTS = {prompt["id"]: prompt["default"] for prompt in EDITABLE_PROMPTS}
+
+
+def resolve_prompts(overrides=None) -> dict:
+    """
+    The prompts one run uses: the experiment's own versions where it has
+    them, the defaults everywhere else.
+
+    A blank or non-string override counts as unset, so clearing a prompt in
+    the editor can never send the model an empty system prompt.
+
+    Args:
+        overrides: experiment_data.prompts, {prompt id: text}, or None
+
+    Returns:
+        dict: {prompt id: text} for every id in EDITABLE_PROMPTS
+    """
+    resolved = dict(DEFAULT_PROMPTS)
+    if not isinstance(overrides, dict):
+        return resolved
+    for prompt_id in resolved:
+        text = overrides.get(prompt_id)
+        if isinstance(text, str) and text.strip():
+            resolved[prompt_id] = text[:MAX_PROMPT_CHARS]
+    return resolved
+
+
+def customized_prompt_ids(resolved: dict) -> list:
+    """The ids of the prompts in `resolved` that differ from the defaults."""
+    return [pid for pid, text in resolved.items() if text != DEFAULT_PROMPTS.get(pid)]

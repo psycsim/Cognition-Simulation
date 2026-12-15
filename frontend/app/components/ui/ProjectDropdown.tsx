@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { MoreVertical, Edit, Edit2, Copy, Trash2, Folder, FolderInput, Play } from "lucide-react";
+import { MoreVertical, Edit2, Copy, Trash2, Folder, FolderInput, Play } from "lucide-react";
 
 interface Folder {
   folder_id: string;
@@ -17,8 +17,6 @@ interface ProjectDropdownProps {
   onRename?: () => void;
   onReplicate?: () => void;
   onCopy?: () => void;
-  onRunAgain?: () => void;
-  onModify?: () => void;
   onDelete?: () => void;
   onMoveToFolder?: (folderId: string | null) => void;
   folders?: Folder[];
@@ -32,8 +30,6 @@ export default function ProjectDropdown({
   onRename,
   onReplicate,
   onCopy,
-  onRunAgain,
-  onModify,
   onDelete,
   onMoveToFolder,
   folders = [],

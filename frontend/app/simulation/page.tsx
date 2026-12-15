@@ -4,7 +4,7 @@ import React, { useEffect, useState, useRef, useCallback, useMemo, Suspense } fr
 import { useSearchParams } from "next/navigation";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
-import { Save, Download, HelpCircle, Sparkles, Info } from "lucide-react";
+import { Save, Download, Sparkles, Info, MessageSquareText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { db } from "../utils/db";
 import { userStorage } from "../utils/guest";
@@ -20,6 +20,8 @@ import { Node, Edge } from "@xyflow/react";
 import Spinner from "../components/ui/spinner";
 import IntroductionSelectionModal from "@/app/components/IntroductionSelectionModal";
 import AddMeasureModal from "../components/AddMeasureModal";
+import PromptsModal, { type PreviewStep } from "../components/PromptsModal";
+import { type PromptOverrides, readStoredOverrides } from "../utils/prompts";
 import type { Measure, MeasureDraft } from "../types/measure";
 import { createMeasure, mapMeasureRow } from "../utils/measures";
 import { toast } from "sonner";
@@ -99,6 +101,17 @@ function SimulationPageContent() {
     // the user last picked is read back once it reaches the browser.
     (typeof window === 'undefined' ? null : userStorage().getItem('simulation-model')) ?? 'gemini'
   );
+  // The prompts this simulation rewrote (prompt id -> text); empty means the
+  // defaults. Saved with the experiment as experiment_data.prompts.
+  const [promptOverrides, setPromptOverrides] = useState<PromptOverrides>(() => {
+    if (!readSimulationFromStorage()) return {};
+    try {
+      return readStoredOverrides(JSON.parse(userStorage().getItem('simulation-prompts') ?? '{}'));
+    } catch {
+      return {};
+    }
+  });
+  const [showPromptsModal, setShowPromptsModal] = useState(false);
   const [sampleSizeInput, setSampleSizeInput] = useState<string>(() => {
     if (!readSimulationFromStorage()) return '10';
     const saved = userStorage().getItem('simulation-sample-size');
@@ -545,6 +558,9 @@ function SimulationPageContent() {
         study_introduction: studyIntroduction || "",
         model: selectedModel,
       };
+      if (Object.keys(promptOverrides).length > 0) {
+        experimentData.prompts = promptOverrides;
+      }
       if (selectedSampleDetails) {
         experimentData.sample = {
           id: selectedSampleDetails.id,
@@ -556,7 +572,7 @@ function SimulationPageContent() {
         };
       }
 
-      let data, error;
+      let error;
 
       // If we're modifying an existing experiment, update it; otherwise create a new draft
       if (modifyExperimentId) {
@@ -581,7 +597,6 @@ function SimulationPageContent() {
             .select()
             .single();
 
-          data = result.data;
           error = result.error;
         } else {
           // Create a new draft (the existing experiment is not a draft)
@@ -600,7 +615,6 @@ function SimulationPageContent() {
             .select()
             .single();
 
-          data = result.data;
           error = result.error;
         }
       } else {
@@ -620,7 +634,6 @@ function SimulationPageContent() {
           .select()
           .single();
 
-        data = result.data;
         error = result.error;
       }
 
@@ -647,6 +660,7 @@ function SimulationPageContent() {
     setSampleSize(10);
     setSampleSizeError("");
     setTitleError("");
+    setPromptOverrides({});
     
     // Clear React Flow
     if (reactFlowRef.current) {
@@ -660,6 +674,7 @@ function SimulationPageContent() {
     userStorage().removeItem('simulation-introduction');
     userStorage().removeItem('simulation-sample');
     userStorage().removeItem('simulation-sample-size');
+    userStorage().removeItem('simulation-prompts');
     userStorage().removeItem('last-loaded-modify-experiment-id');
     
     // Reset the modify experiment ref
@@ -686,50 +701,54 @@ function SimulationPageContent() {
   );
   const hasEnoughCredits = canRun(credits);
 
-  // Helper function to compare two experiment data objects
-  // Returns true if they are identical (same title, sample.id, and steps)
-  const areExperimentsIdentical = (original: any, newData: any): boolean => {
-    // Compare title
-    if ((original.title || '') !== (newData.title || '')) {
-      return false;
+  // For the prompts preview: the first path through the design, the way one
+  // persona would travel it.
+  const promptPreviewSteps = useMemo<PreviewStep[]>(() => {
+    if (!showPromptsModal) return [];
+    let steps: Step[] = [];
+    try {
+      steps = convertFlowNodesToSteps(flowNodes, flowEdges);
+    } catch {
+      return [];
     }
-
-    // Compare sample ID
-    if ((original.sample?.id || '') !== (newData.sample?.id || '')) {
-      return false;
+    const byId = new Map(steps.map(step => [step.id, step]));
+    const path: PreviewStep[] = [];
+    const seen = new Set<string>();
+    let current = steps.find(step => (step.previous || []).length === 0);
+    while (current && !seen.has(current.id) && path.length < 3) {
+      seen.add(current.id);
+      path.push({
+        label: current.label || 'Untitled step',
+        instructions: current.instructions || '',
+        isMeasure: current.kind === 'measure',
+      });
+      current = byId.get((current.next || [])[0]);
     }
+    return path;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showPromptsModal, flowNodes, flowEdges, measures]);
 
-    // Compare steps (label, instructions, temperature)
-    const originalSteps = original.steps || [];
-    const newSteps = newData.steps || [];
-
-    if (originalSteps.length !== newSteps.length) {
-      return false;
+  // An example persona in the form the backend sends: the sample's first
+  // generated persona when it has one, otherwise one built from its attributes.
+  const promptPreviewPersona = useMemo(() => {
+    const sample = samples.find(s => s.id === selectedSample);
+    const describe = (entries: [string, unknown][]) =>
+      `a person with ${entries.map(([key, value]) => `${key}: ${value}`).join(', ')}`;
+    const cached = Array.isArray(sample?.persona) ? sample!.persona[0] : null;
+    if (cached && typeof cached === 'object') {
+      // Exactly as the backend writes it, internal `number` field included.
+      return describe(Object.entries(cached));
     }
-
-    for (let i = 0; i < originalSteps.length; i++) {
-      const origStep = originalSteps[i];
-      const newStep = newSteps[i];
-
-      const sameBranching =
-        JSON.stringify(origStep.previous || []) === JSON.stringify(newStep.previous || []) &&
-        JSON.stringify(origStep.next || []) === JSON.stringify(newStep.next || []) &&
-        (origStep.sample_proportion ?? 100) === (newStep.sample_proportion ?? 100);
-
-      if (
-        (origStep.label || '') !== (newStep.label || '') ||
-        (origStep.instructions || '') !== (newStep.instructions || '') ||
-        (origStep.temperature || 0) !== (newStep.temperature || 0) ||
-        (origStep.kind || '') !== (newStep.kind || '') ||
-        (origStep.measure_id || '') !== (newStep.measure_id || '') ||
-        !sameBranching
-      ) {
-        return false;
-      }
-    }
-
-    return true;
-  };
+    const attributes = Array.isArray(sample?.attributes) ? sample!.attributes : [];
+    const entries: [string, unknown][] = attributes
+      .filter((attr: any) => attr?.label)
+      .slice(0, 6)
+      .map((attr: any) => [attr.label, Array.isArray(attr.values) && attr.values.length ? attr.values[0] : '…']);
+    return entries.length
+      ? describe(entries)
+      : 'a person with Age: 34, Gender: Female, Education: Bachelor\'s degree';
+  }, [samples, selectedSample]);
+  const customPromptCount = Object.keys(promptOverrides).length;
 
   // Does every step's share of the sample add up? The canvas highlights the
   // steps that don't, and the run button stays greyed out until they do.
@@ -996,7 +1015,6 @@ function SimulationPageContent() {
     // Validate sample size (10-50) – use current input when focused, else committed value
     const rawSize = isSampleSizeFocused ? parseInt(sampleSizeInput.trim(), 10) : sampleSize;
     const isEmpty = sampleSizeInput.trim() === "";
-    const size = isEmpty || Number.isNaN(rawSize) ? 10 : Math.min(50, Math.max(10, rawSize));
     if (isEmpty || Number.isNaN(rawSize) || rawSize < 10 || rawSize > 50) {
       if (isSampleSizeFocused) setIsSampleSizeFocused(false);
       setSampleSizeError(isEmpty ? "Sample size is required." : rawSize < 10 ? "Sample size must be at least 10." : rawSize > 50 ? "Sample size must be at most 50." : "Enter a valid sample size (10–50).");
@@ -1061,6 +1079,7 @@ function SimulationPageContent() {
       title: processTitle || "Simulation Flow",
       study_introduction: studyIntroduction || "",
       model: selectedModel,
+      ...(Object.keys(promptOverrides).length > 0 ? { prompts: promptOverrides } : {}),
       sample: {
         id: selectedSampleDetails.id,
         name: selectedSampleDetails.name,
@@ -1510,6 +1529,7 @@ function SimulationPageContent() {
       setProcessTitle(experimentData.title || "");
       setProcessDescription(experimentData.description || experimentData.process_description || "");
       setStudyIntroduction(experimentData.study_introduction || experimentData.introduction || "");
+      setPromptOverrides(readStoredOverrides(experimentData.prompts));
 
       // Import sample: prefer experiment_data.sample.id, else resolve by sample name from row or payload
       let sampleId = experimentData.sample?.id || experimentData.sample_id || "";
@@ -1578,6 +1598,7 @@ function SimulationPageContent() {
       setProcessTitle("");
       setStudyIntroduction("");
       setSelectedSample("");
+      setPromptOverrides({});
       setSimulationHasBeenRun(false);
       if (reactFlowRef.current) {
         reactFlowRef.current.clearFlow();
@@ -1641,6 +1662,10 @@ function SimulationPageContent() {
       userStorage().setItem('simulation-description', processDescription);
     }
   }, [processDescription]);
+
+  useEffect(() => {
+    userStorage().setItem('simulation-prompts', JSON.stringify(promptOverrides));
+  }, [promptOverrides]);
 
   useEffect(() => {
     if (sampleSize >= 10 && sampleSize <= 50) {
@@ -1709,7 +1734,7 @@ function SimulationPageContent() {
   return (
     <AppLayout 
       currentPage="simulation" 
-      headerTitle=""
+     
       userData={userData}
     >
       {!simulationHasBeenRun && <CreditsBanner credits={credits} />}
@@ -1909,29 +1934,6 @@ function SimulationPageContent() {
                 Realign
               </Button>
             </div>
-            {/* Undo/Redo buttons - commented out until functionality is implemented */}
-            {/* <div className="flex gap-1">
-              <Button 
-                variant="outline" 
-                size="sm" 
-                className="flex-1 p-1"
-                onClick={() => reactFlowRef.current?.undo()}
-                disabled={!reactFlowRef.current?.canUndo()}
-                title="Undo"
-              >
-                <RotateCcw className="w-3 h-3" />
-              </Button>
-              <Button 
-                variant="outline" 
-                size="sm" 
-                className="flex-1 p-1"
-                onClick={() => reactFlowRef.current?.redo()}
-                disabled={!reactFlowRef.current?.canRedo()}
-                title="Redo"
-              >
-                <RotateCw className="w-3 h-3" />
-              </Button>
-            </div> */}
           </div>
 
           {/* Model Selection */}
@@ -1948,6 +1950,29 @@ function SimulationPageContent() {
             >
               <option value="gemini">Gemini</option>
             </select>
+          </div>
+
+          {/* Prompts */}
+          <div>
+            <h3 className="text-sm font-semibold text-gray-700 mb-2">Prompts:</h3>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setShowPromptsModal(true)}
+              className="w-full justify-start gap-2 text-sm"
+            >
+              <MessageSquareText className="w-4 h-4" />
+              {simulationHasBeenRun ? "View prompts" : "View & edit prompts"}
+            </Button>
+            <p className="mt-1 text-xs text-gray-500">
+              {customPromptCount === 0
+                ? "Using the default prompts."
+                : (
+                  <span className="text-blue-700">
+                    {customPromptCount} custom prompt{customPromptCount === 1 ? "" : "s"}
+                  </span>
+                )}
+            </p>
           </div>
 
           {/* Pick Sample Section */}
@@ -2166,6 +2191,17 @@ function SimulationPageContent() {
         oldIntroduction={studyIntroduction}
         newIntroduction={generatedIntroduction}
         onSelect={handleIntroductionSelect}
+      />
+
+      <PromptsModal
+        isOpen={showPromptsModal}
+        onClose={() => setShowPromptsModal(false)}
+        overrides={promptOverrides}
+        onSave={setPromptOverrides}
+        readOnly={simulationHasBeenRun}
+        studyIntroduction={studyIntroduction}
+        previewSteps={promptPreviewSteps}
+        examplePersona={promptPreviewPersona}
       />
 
       {/* The same form the Measures page uses, opened from a measure node */}

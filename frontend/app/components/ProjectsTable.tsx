@@ -61,8 +61,6 @@ interface ProjectsTableProps {
   onDelete?: (projectId: string) => Promise<boolean>;
   onReplicate?: (projectId: string) => Promise<boolean>;
   onCopy?: (projectId: string) => Promise<boolean>;
-  onRunAgain?: (projectId: string) => Promise<boolean>;
-  onMoveToFolder?: (projectId: string) => void;
   onDropToFolder?: (projectId: string, folderId: string | null) => void;
   onRenameFolder?: (folderId: string, currentName: string) => void;
   onDeleteFolder?: (folderId: string) => void;
@@ -85,8 +83,6 @@ export default function ProjectsTable({
   onDelete,
   onReplicate,
   onCopy,
-  onRunAgain,
-  onMoveToFolder,
   onDropToFolder,
   onRenameFolder,
   onDeleteFolder,
@@ -270,14 +266,7 @@ export default function ProjectsTable({
     projectsByFolder.get(folderId)!.push(project);
   });
 
-  // Get folder name by ID
-  const getFolderName = (folderId: string | null): string => {
-    if (!folderId) return "Root";
-    const folder = folders.find(f => f.folder_id === folderId);
-    return folder ? folder.folder_name : "Unknown Folder";
-  };
-
-  const renderProjectRow = (project: Project, index: number, isInFolder: boolean = false, totalInGroup: number = 0) => {
+  const renderProjectRow = (project: Project, index: number, isInFolder: boolean = false) => {
     const projectIndex = sortedProjects.findIndex(p => p.id === project.id);
     // Use experiment_id if available, otherwise fall back to id
     const projectId = project.experiment_id || project.id;
@@ -353,8 +342,6 @@ export default function ProjectsTable({
                         }}
                         onReplicate={() => onReplicate?.(project.id!)}
                         onCopy={() => onCopy?.(project.id!)}
-                        onRunAgain={() => onRunAgain?.(project.id!)}
-                        onModify={() => onModify?.(project.id!)}
                         onDelete={() => onDelete?.(project.id!)}
                         onMoveToFolder={(folderId) => {
                           if (projectId && onDropToFolder) {
@@ -417,8 +404,6 @@ export default function ProjectsTable({
                       }}
                       onReplicate={() => onReplicate?.(project.id!)}
                       onCopy={() => onCopy?.(project.id!)}
-                      onRunAgain={() => onRunAgain?.(project.id!)}
-                      onModify={() => onModify?.(project.id!)}
                       onDelete={() => onDelete?.(project.id!)}
                       onMoveToFolder={(folderId) => {
                         if (projectId && onDropToFolder) {
@@ -597,7 +582,7 @@ export default function ProjectsTable({
                     <td className="px-6 py-3 bg-gray-50"></td>
                   </tr>
                   {expandedFolders.has(folder.folder_id) && folderProjects.map((project, idx) => 
-                    renderProjectRow(project, idx, true, folderProjects.length)
+                    renderProjectRow(project, idx, true)
                   )}
                 </Fragment>
               );
@@ -612,14 +597,14 @@ export default function ProjectsTable({
 
             {/* Render root projects (no folder) - after folders, without header */}
             {rootProjects.map((project, idx) =>
-              renderProjectRow(project, idx, false, rootProjects.length)
+              renderProjectRow(project, idx, false)
             )}
             
             {/* Fallback: if no projects are showing and we have projects, show them all as root */}
             {hasAnyProjects && !hasRootProjects && !hasFolderProjects && (
               <>
                 {sortedProjects.map((project, idx) => 
-                  renderProjectRow(project, idx, false, sortedProjects.length)
+                  renderProjectRow(project, idx, false)
                 )}
               </>
             )}

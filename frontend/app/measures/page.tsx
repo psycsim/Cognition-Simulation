@@ -2,10 +2,9 @@
 
 import React, { useEffect, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import Link from "next/link";
 import { Plus, ChevronDown, ChevronRight, MoreVertical, Edit, Edit2, Copy, Trash2, Folder, FolderPlus, FolderInput, FileText } from "lucide-react";
 import { Button } from "../../components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/card";
+import { Card, CardContent } from "../../components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table";
 import { db } from "../utils/db";
 import { useAuth } from "../hooks/useAuth";
@@ -15,7 +14,7 @@ import SubHeader from "../components/layout/SubHeader";
 import AddMeasureModal from "../components/AddMeasureModal";
 import Spinner from "../components/ui/spinner";
 import SortableTableHeader from "../components/ui/SortableTableHeader";
-import type { DesiredValue, Measure } from "../types/measure";
+import type { Measure } from "../types/measure";
 import { createMeasure, mapMeasureRow, updateMeasure } from "../utils/measures";
 import { userStorage } from "../utils/guest";
 
@@ -826,7 +825,7 @@ export default function MeasuresPage() {
   return (
     <AppLayout 
       currentPage="measures" 
-      headerTitle=""
+     
       userData={userData}
     >
       <SubHeader

@@ -1,9 +1,7 @@
 """
-Flask application for handling LLM evaluation and response analysis.
-
-This application provides an API endpoint for evaluating LLM responses using various metrics
-and storing the results in Supabase. It integrates with Google's Gemini API for LLM operations
-and handles CORS for both development and production environments.
+Flask API for Psycsim: runs simulations (signed-in and guest), generates study
+steps, parses PDFs into studies, serves the editable prompts, and handles
+credits and Stripe checkout. Results and progress are stored in Supabase.
 """
 
 from flask import Flask, Blueprint, request, jsonify
@@ -14,9 +12,8 @@ import os
 from supabase import create_client, Client
 from pathlib import Path
 from langchain_core.messages import SystemMessage, HumanMessage
-# from utils.cosine_sim import *
-from utils.simulation import *
-from utils.evaluate import *
+from utils.simulation import baseline_prompt
+from utils.evaluate import evaluate
 from utils.graph import normalize_graph, validate_graph
 from utils.sampling import generate_personas, personas_match
 from utils.llm import get_llm, resolve_model_name, DEFAULT_MODEL
@@ -37,7 +34,11 @@ from utils.prompts import (
     GENERATE_STEPS_SYSTEM_PROMPT,
     get_generate_steps_user_prompt,
     PARSE_PDF_SYSTEM_PROMPT,
-    get_parse_pdf_user_prompt
+    get_parse_pdf_user_prompt,
+    EDITABLE_PROMPTS,
+    MAX_PROMPT_CHARS,
+    resolve_prompts,
+    customized_prompt_ids,
 )
 import base64
 import threading
@@ -46,7 +47,6 @@ import json
 import re
 import logging
 import stripe
-import typing_extensions as typing
 from datetime import datetime
 
 # Configure logging
@@ -276,9 +276,6 @@ def charge_and_record(user_id, token_row_id, amount_usd):
     return charged
 
 
-# Keep GEMINI_KEY available for reference; get_llm() reads it from env directly.
-key_g = os.environ.get('GEMINI_KEY')
-
 # Stripe configuration. The secret key lives only on the backend.
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY")
 STRIPE_CURRENCY = "usd"
@@ -396,7 +393,11 @@ def run_evaluation(uuid, data, model_name, jwt=None, sink=None):
         graph_errors = validate_graph(ordered_steps, step_parents, step_children)
         if graph_errors:
             raise ValueError("Invalid simulation design: " + " ".join(graph_errors))
-        data = {**data, 'steps': ordered_steps}
+        # The experiment's own prompts where the researcher rewrote them, the
+        # defaults elsewhere. Resolved once so the simulation, the evaluation
+        # and the export's record of the run all see the same text.
+        prompts = resolve_prompts(data.get('prompts'))
+        data = {**data, 'steps': ordered_steps, 'prompts': prompts}
 
         # Number of sample rows (personas) to use for this run: from request, clamped to 10-50
         num_samples = data.get('iters', 10)
@@ -444,17 +445,15 @@ def run_evaluation(uuid, data, model_name, jwt=None, sink=None):
             'sample_name': sample.get('name', ''),
             'study_introduction': data.get('study_introduction', ''),
             'attributes': attributes,
+            'prompts': prompts,
+            'customized_prompts': customized_prompt_ids(prompts),
         }
         fn, eval_tokens = evaluate(
             df, model_name, steps, progress_callback=on_eval_unit,
-            scale_answers=scale_answers, summary_spec=summary_spec
+            scale_answers=scale_answers, summary_spec=summary_spec,
+            system_prompt=prompts['evaluation_system'],
         )
 
-        df = df.replace('\n', '', regex=True)
-        # sim_matrix = create_sim_matrix(df)
-        
-        # Progress already at 80% from callback; post-process is fast
-        
         # Calculate total token usage for prompts
         total_prompt_input_token = sum(token_dict.get('prompt_tokens', 0) for token_dict in (prompt_tokens or []))
         total_prompt_output_token = sum(token_dict.get('response_tokens', 0) for token_dict in (prompt_tokens or []))
@@ -605,6 +604,17 @@ class Evaluation(Resource):
             return jsonify({"status": "started", "task_id": task_id})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)})
+
+
+class Prompts(Resource):
+    """
+    The prompts a researcher can rewrite for an experiment, with their default
+    text, so the simulation page can show and prefill them. Static and public:
+    it holds no user data.
+    """
+
+    def get(self):
+        return {"prompts": EDITABLE_PROMPTS, "max_chars": MAX_PROMPT_CHARS}
 
 
 class Progress(Resource):
@@ -1553,6 +1563,7 @@ class GuestDiscard(Resource):
 # Register the resources with the API
 api.add_resource(Evaluation, "/evaluate")
 api.add_resource(Progress, "/progress")
+api.add_resource(Prompts, "/prompts")
 api.add_resource(GenerateSteps, "/generate-steps")
 api.add_resource(ParsePDF, "/parse-pdf")
 api.add_resource(Checkout, "/checkout")

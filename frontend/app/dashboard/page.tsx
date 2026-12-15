@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { Play, Trash2, Folder, FolderPlus, FileUp } from "lucide-react";
+import { Play, Trash2, Folder, FolderPlus } from "lucide-react";
 import { createPortal } from "react-dom";
 import { db } from "../utils/db";
 import { startEvaluation } from "../utils/startEvaluation";
@@ -21,14 +21,6 @@ import { toSampleAttributesJson } from "../data/attributeCatalog";
 import CreditsBanner from "../components/CreditsBanner";
 import { useCredits } from "../hooks/useCredits";
 import { userStorage } from "../utils/guest";
-
-interface SimulationHistoryItem {
-  created_at: string;
-  name: string;
-  url: string;
-  sample_name?: string;
-  status?: string;
-}
 
 type Sample = {
   id: string;
@@ -89,14 +81,10 @@ interface UserData {
   pic_url: string;
 }
 
-// Mock data for demonstration - replace with real data
-
-
 export default function DashboardHistory() {
   const router = useRouter();
   const { user, isLoading, isAuthenticated } = useAuth();
   const { credits } = useCredits(isAuthenticated);
-  const [history, setHistory] = useState<SimulationHistoryItem[]>([]);
   const [userData, setUserData] = useState<UserData | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loadingProjects, setLoadingProjects] = useState(false);
@@ -106,15 +94,11 @@ export default function DashboardHistory() {
   const [projectToRename, setProjectToRename] = useState<{ id: string; name: string } | null>(null);
   const [newName, setNewName] = useState("");
   const [isReplicating, setIsReplicating] = useState(false);
-  const [showRunAgainConfirm, setShowRunAgainConfirm] = useState(false);
-  const [projectToRunAgain, setProjectToRunAgain] = useState<string | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [showNewFolderModal, setShowNewFolderModal] = useState(false);
   const [showPDFImportModal, setShowPDFImportModal] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
-  const [showMoveToFolderModal, setShowMoveToFolderModal] = useState(false);
-  const [projectToMove, setProjectToMove] = useState<string | null>(null);
   const [showRenameFolderModal, setShowRenameFolderModal] = useState(false);
   const [folderToRename, setFolderToRename] = useState<{ id: string; name: string } | null>(null);
   const [newFolderRename, setNewFolderRename] = useState("");
@@ -127,7 +111,6 @@ export default function DashboardHistory() {
 
   // Replicate modal state
   const [showReplicateModal, setShowReplicateModal] = useState(false);
-  const [replicateProjectId, setReplicateProjectId] = useState<string | null>(null);
   const [replicateOriginalData, setReplicateOriginalData] = useState<any>(null);
   const [replicateSamples, setReplicateSamples] = useState<Sample[]>([]);
   const [replicateSampleId, setReplicateSampleId] = useState<string>("");
@@ -214,15 +197,6 @@ export default function DashboardHistory() {
     user?.user_id ?? null,
     handleProgressUpdate
   );
-
-  const getHistory = async (userId: string) => {
-    const { data, error } = await db.from("dashboard").select("created_at, name, url").eq("user_id", userId);
-    if (error) {
-      console.error("Error fetching history:", error);
-    } else {
-      setHistory(data);
-    }
-  };
 
   const getUserData = async (userId: string) => {
     const { data, error } = await db
@@ -726,9 +700,6 @@ export default function DashboardHistory() {
           return folder;
         });
       });
-      
-      setShowMoveToFolderModal(false);
-      setProjectToMove(null);
     } catch (error) {
       console.error("Error in move to folder operation:", error);
       alert(`Error moving project to folder: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`);
@@ -1201,7 +1172,6 @@ export default function DashboardHistory() {
       setReplicateSampleSizeStr(String(initialSize));
       setReplicateTextModel(experimentData.text_model || experimentData.model || "gemini");
       setReplicateEvalModel(experimentData.evaluations_model || experimentData.model || "gemini");
-      setReplicateProjectId(projectId);
       setShowReplicateModal(true);
     } catch (error) {
       console.error("Error preparing replication:", error);
@@ -1261,7 +1231,6 @@ export default function DashboardHistory() {
 
         await getProjects(user.user_id);
         setShowReplicateModal(false);
-        setReplicateProjectId(null);
         setReplicateOriginalData(null);
       } else {
         throw new Error(result.message || "Failed to start experiment");
@@ -1276,7 +1245,6 @@ export default function DashboardHistory() {
 
   const cancelReplicate = () => {
     setShowReplicateModal(false);
-    setReplicateProjectId(null);
     setReplicateOriginalData(null);
     setReplicateSampleSizeStr("10");
   };
@@ -1344,63 +1312,6 @@ export default function DashboardHistory() {
     return true;
   };
 
-  const handleRunAgain = async (projectId: string) => {
-    setProjectToRunAgain(projectId);
-    setShowRunAgainConfirm(true);
-    return true;
-  };
-
-  const confirmRunAgain = async () => {
-    if (!projectToRunAgain || !user || isReplicating) return;
-
-    setIsReplicating(true);
-    try {
-      const { data, error } = await db
-        .from("experiments")
-        .select("*")
-        .eq("experiment_id", projectToRunAgain)
-        .single();
-
-      if (error) {
-        console.error("Error fetching experiment:", error);
-        alert("Error loading experiment. Please try again.");
-        setIsReplicating(false);
-        return;
-      }
-
-      const experimentData = data.experiment_data;
-      const uuid = crypto.randomUUID();
-      const { body: result } = await startEvaluation(uuid, experimentData);
-
-      if (result.status === "started") {
-        const originalFolderId = data.folder_id ?? null;
-        await db
-          .from("experiments")
-          .update({ folder_id: originalFolderId })
-          .eq("experiment_id", uuid);
-
-        await getProjects(user.user_id);
-        setShowRunAgainConfirm(false);
-        setProjectToRunAgain(null);
-        alert("Experiment is running. The new simulation will appear in your list when it completes.");
-      } else {
-        throw new Error(result.message || "Failed to start experiment");
-      }
-    } catch (error) {
-      console.error("Error running experiment again:", error);
-      alert(`Error: ${error instanceof Error ? error.message : "Unknown error"}`);
-    } finally {
-      setIsReplicating(false);
-      setShowRunAgainConfirm(false);
-      setProjectToRunAgain(null);
-    }
-  };
-
-  const cancelRunAgain = () => {
-    setShowRunAgainConfirm(false);
-    setProjectToRunAgain(null);
-  };
-
   const handleDelete = async (projectId: string) => {
     setProjectToDelete(projectId);
     setShowDeleteConfirm(true);
@@ -1448,7 +1359,6 @@ export default function DashboardHistory() {
     if (user && isAuthenticated && !hasInitiallyLoadedRef.current) {
       hasInitiallyLoadedRef.current = true;
       getUserData(user.user_id);
-      // getHistory(user.user_id);
       // Wait for both projects and folders so table renders with items already in folders (no flash)
       Promise.all([
         getProjects(user.user_id),
@@ -1490,7 +1400,7 @@ export default function DashboardHistory() {
   return (
     <AppLayout 
       currentPage="dashboard" 
-      headerTitle=""
+     
       userData={userData}
     >
       <CreditsBanner credits={credits} />
@@ -1545,11 +1455,6 @@ export default function DashboardHistory() {
               onDelete={handleDelete}
               onReplicate={handleReplicate}
               onCopy={handleCopy}
-              onRunAgain={handleRunAgain}
-              onMoveToFolder={(projectId) => {
-                setProjectToMove(projectId);
-                setShowMoveToFolderModal(true);
-              }}
               onDropToFolder={(projectId, folderId) => {
                 handleMoveToFolder(projectId, folderId);
               }}
@@ -1684,51 +1589,6 @@ export default function DashboardHistory() {
         document.body
       )}
 
-      {/* Run Again (Replicate) Confirmation Modal */}
-      {showRunAgainConfirm && createPortal(
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[99999]">
-          <div className="bg-white rounded-lg p-6 max-w-md w-full mx-4">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 bg-blue-100 rounded-full flex items-center justify-center">
-                <Play className="w-5 h-5 text-blue-600" />
-              </div>
-              <div>
-                <h3 className="text-lg font-semibold text-gray-900">Run experiment again</h3>
-                <p className="text-sm text-gray-500">This will rerun the experiment with the same configuration</p>
-              </div>
-            </div>
-            <p className="text-gray-700 mb-6">
-              Are you sure you want to run this experiment again? The experiment will be rerun with the exact same configuration, steps, and sample. A new simulation will be created and started.
-            </p>
-            <div className="flex gap-3 justify-end">
-              <Button
-                onClick={cancelRunAgain}
-                variant="outline"
-                className="px-4 py-2"
-                disabled={isReplicating}
-              >
-                Cancel
-              </Button>
-              <Button
-                onClick={confirmRunAgain}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-2"
-                disabled={isReplicating}
-              >
-                {isReplicating ? (
-                  <>
-                    <Spinner size="sm" />
-                    <span>Starting...</span>
-                  </>
-                ) : (
-                  "Run again"
-                )}
-              </Button>
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
       {/* Delete Confirmation Modal */}
       {showDeleteConfirm && createPortal(
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[99999]">
@@ -1817,52 +1677,6 @@ export default function DashboardHistory() {
                 ) : (
                   "Create"
                 )}
-              </Button>
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
-      {/* Move to Folder Modal */}
-      {showMoveToFolderModal && createPortal(
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[99999]">
-          <div className="bg-white rounded-lg p-6 max-w-md w-full mx-4">
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">Move to Folder</h3>
-            <div className="mb-6">
-              <p className="text-sm text-gray-600 mb-4">Select a folder to move this project to:</p>
-              <div className="space-y-2 max-h-64 overflow-y-auto">
-                {folders.map((folder) => (
-                  <button
-                    key={folder.folder_id}
-                    onClick={() => {
-                      if (projectToMove) {
-                        handleMoveToFolder(projectToMove, folder.folder_id);
-                      }
-                    }}
-                    className="w-full flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 rounded-lg transition-colors text-left"
-                  >
-                    <Folder className="w-4 h-4 text-blue-600" />
-                    <span>{folder.folder_name}</span>
-                    {folder.project_count !== undefined && (
-                      <span className="ml-auto text-xs text-gray-500">
-                        ({folder.project_count} {folder.project_count === 1 ? 'simulation' : 'simulations'})
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="flex gap-3 justify-end">
-              <Button
-                onClick={() => {
-                  setShowMoveToFolderModal(false);
-                  setProjectToMove(null);
-                }}
-                variant="outline"
-                className="px-4 py-2"
-              >
-                Cancel
               </Button>
             </div>
           </div>

@@ -1,9 +1,8 @@
 "use client";
 
-import React, { useEffect, useState, useRef, useMemo } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import Link from "next/link";
-import { ChevronDown, ChevronUp, Plus, Users, MoreVertical, Trash2, Edit, Edit2, Copy, Folder, FolderPlus, FolderInput, ChevronRight } from "lucide-react";
+import { ChevronDown, Plus, Users, MoreVertical, Trash2, Edit, Edit2, Copy, Folder, FolderPlus, FolderInput, ChevronRight } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../../components/ui/table";
@@ -108,40 +107,6 @@ export default function SamplesPage() {
   // Sorting state
   const [sortConfig, setSortConfig] = useState<{key: string, direction: 'asc' | 'desc'} | null>({ key: 'created_date', direction: 'desc' });
 
-  // Table sort: 'name' | 'date' | 'attributes', direction asc/desc
-  type SortColumn = 'name' | 'date' | 'attributes';
-  const [sortColumn, setSortColumn] = useState<SortColumn | null>(null);
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
-
-  const sortedSamples = useMemo(() => {
-    if (!sortColumn) return samples;
-    const sorted = [...samples].sort((a, b) => {
-      let cmp = 0;
-      if (sortColumn === 'name') {
-        cmp = (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
-      } else if (sortColumn === 'date') {
-        const da = new Date(a.created_at).getTime();
-        const db = new Date(b.created_at).getTime();
-        cmp = da - db;
-      } else if (sortColumn === 'attributes') {
-        const na = Array.isArray(a.attributes) ? a.attributes.length : 0;
-        const nb = Array.isArray(b.attributes) ? b.attributes.length : 0;
-        cmp = na - nb;
-      }
-      return sortDirection === 'asc' ? cmp : -cmp;
-    });
-    return sorted;
-  }, [samples, sortColumn, sortDirection]);
-
-  const handleSort = (column: SortColumn) => {
-    if (sortColumn === column) {
-      setSortDirection((d) => (d === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortColumn(column);
-      setSortDirection('asc');
-    }
-  };
-
   const handleTableSort = (key: string) => {
     setSortConfig((prev) => {
       if (prev?.key === key) {
@@ -150,25 +115,6 @@ export default function SamplesPage() {
       return { key, direction: 'asc' as const };
     });
   };
-
-  const SortHeader = ({ column, children }: { column: SortColumn; children: React.ReactNode }) => (
-    <TableHead>
-      <button
-        type="button"
-        onClick={() => handleSort(column)}
-        className="flex items-center gap-1 font-medium hover:text-blue-600 transition-colors text-left w-full"
-      >
-        {children}
-        {sortColumn === column ? (
-          sortDirection === 'asc' ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />
-        ) : (
-          <span className="w-4 h-4 inline-block opacity-30">
-            <ChevronDown className="w-4 h-4" />
-          </span>
-        )}
-      </button>
-    </TableHead>
-  );
 
   const getUserData = async (userId: string) => {
     const { data, error } = await db
@@ -854,63 +800,6 @@ export default function SamplesPage() {
     }
   };
 
-  const toggleAttributeValue = async (sampleId: string, categoryIndex: number, valueIndex: number) => {
-    const sample = samples.find(s => s.id === sampleId);
-    if (!sample || !sample.attributeCategories) return;
-
-    const category = sample.attributeCategories[categoryIndex];
-    if (!category || !category.values[valueIndex]) return;
-
-    const valueToToggle = category.values[valueIndex];
-    
-    // Update the attributes array
-    const updatedAttributes = Array.isArray(sample.attributes) ? [...sample.attributes] : [];
-    
-    // Find the attribute that contains this value
-    const attrIndex = updatedAttributes.findIndex(
-      (attr: any) => attr.category === category.name && attr.values?.includes(valueToToggle)
-    );
-
-    if (attrIndex !== -1) {
-      const attribute = updatedAttributes[attrIndex];
-      const valueIndexInAttr = attribute.values.indexOf(valueToToggle);
-      
-      if (valueIndexInAttr !== -1) {
-        // Remove the value
-        attribute.values = attribute.values.filter((v: string) => v !== valueToToggle);
-        
-        // If no values left, remove the attribute entirely
-        if (attribute.values.length === 0) {
-          updatedAttributes.splice(attrIndex, 1);
-        }
-      }
-    }
-
-    // Update in database
-    try {
-      const { error } = await db
-        .from('samples')
-        .update({ attributes: updatedAttributes })
-        .eq('id', sampleId);
-
-      if (error) {
-        console.error('Error updating sample:', error);
-        showError('Failed to update sample. Please try again.');
-        return;
-      }
-
-      // Update local state
-      setSamples(prev => prev.map(s => 
-        s.id === sampleId 
-          ? { ...s, attributes: updatedAttributes, attributeCategories: extractAttributeCategories(updatedAttributes) }
-          : s
-      ));
-    } catch (error) {
-      console.error('Error updating sample:', error);
-      showError('Failed to update sample. Please try again.');
-    }
-  };
-
   const saveRename = async () => {
     if (!renamingSample || !newSampleName.trim()) return;
 
@@ -1098,7 +987,7 @@ export default function SamplesPage() {
   return (
     <AppLayout 
       currentPage="samples" 
-      headerTitle=""
+     
       userData={userData}
     >
       <SubHeader

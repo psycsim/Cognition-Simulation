@@ -10,12 +10,15 @@ stacked sections, meant to be read top to bottom:
                              range, mean and SD of a continuous attribute
     Measures                 definition, anchor points, items and citation
     Steps                    the design graph, one row per step
+    Prompts                  the system prompts and turn templates the run
+                             sent, and which of them the researcher rewrote
 """
 
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from .graph import is_measure_step
 from .sampling import resolve_distribution
+from .prompts import EDITABLE_PROMPTS
 
 
 SHEET_NAME = 'Summary'
@@ -188,8 +191,9 @@ def write_summary_sheet(workbook, spec):
     Add the Summary sheet to `workbook` as its first tab.
 
     `spec` carries title, run_date, model, num_personas, sample_name,
-    study_introduction, attributes (the sample's stored attributes) and
-    steps (the ordered design); any of them may be missing.
+    study_introduction, attributes (the sample's stored attributes), steps
+    (the ordered design), prompts (resolve_prompts' result) and
+    customized_prompts (the ids of the rewritten ones); any may be missing.
     """
     spec = spec or {}
     sheet = workbook.create_sheet(SHEET_NAME, 0)
@@ -247,5 +251,20 @@ def write_summary_sheet(workbook, spec):
     ])
     for row in step_rows(steps):
         out.values(row, bold_first=True)
+
+    prompts = spec.get('prompts') or {}
+    if prompts:
+        out.gap()
+        out.title('Prompts')
+        out.header(['Prompt', 'Source', 'Text'])
+        customized = set(spec.get('customized_prompts') or [])
+        for prompt in EDITABLE_PROMPTS:
+            if prompt['id'] not in prompts:
+                continue
+            out.values([
+                prompt['label'],
+                'Custom' if prompt['id'] in customized else 'Default',
+                prompts[prompt['id']],
+            ], bold_first=True)
 
     return sheet

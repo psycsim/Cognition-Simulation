@@ -68,11 +68,10 @@ referencing that study's own measures).
 | Builder | Used by |
 | --- | --- |
 | `get_generate_steps_user_prompt(user_prompt, title, introduction)` | `app.py` → `GenerateSteps.post()` |
-| `get_study_introduction_turn(study_introduction)` | `simulation.py` → `build_shared_prefix()` |
-| `get_persona_block(persona_str)` | `simulation.py` → `process_row_with_chat()` |
-| `get_step_turn(col_name, instructions)` | `simulation.py` → `process_row_with_chat()` |
+| `get_study_introduction_turn(study_introduction, template)` | `simulation.py` → `build_shared_prefix()` |
+| `get_persona_block(persona_str, template)` | `simulation.py` → `process_row_with_chat()` |
+| `get_step_turn(col_name, instructions, template)` | `simulation.py` → `process_row_with_chat()` |
 | `get_scale_turn(measure_title, instructions, citation, anchor_block, items)` | `simulation.py` → `process_row_with_chat()` |
-| `get_persona_generation_user_prompt(attributes_text)` | `evaluate.py` → `generate_persona_from_attributes()` |
 | `get_evaluation_step_prompt(measures, step_label, step_instructions, step_measures_list)` | `evaluate.py` → `build_step_prefix()` |
 | `get_evaluation_user_prompt(step_output)` | `evaluate.py` → `process_row()` |
 | `get_evaluation_rubric_prompt(step_sections)` | `evaluate.py` → `build_rubric_prefix()` |
@@ -166,11 +165,6 @@ changes what the model sees. To keep the prefix shared:
 `extract_usage()` reports the cache hits as `cached_tokens`, and each run logs
 its hit rate (`Run ... cache hits: ...`).
 
-### `get_persona_generation_user_prompt`
-
-Injects `attributes_text` (demographics as name/value lines) and asks for a 3-4
-sentence third-person persona description. Used when a sample row has no persona.
-
 ### The evaluation prompts
 
 **Cached layout** (the run's rubric reaches Gemini's 1,024-token minimum):
@@ -193,6 +187,42 @@ weak context only.
 
 ---
 
+## Editable prompts
+
+Researchers can see and rewrite five prompts per experiment from the
+simulation page ("View & edit prompts" in the left sidebar):
+
+| Id | Default | Kind |
+| --- | --- | --- |
+| `participant_system` | `PARTICIPANT_SYSTEM_PROMPT` | system prompt |
+| `study_introduction_turn` | `STUDY_INTRODUCTION_TURN_TEMPLATE` | template: `{{study_introduction}}` |
+| `persona_turn` | `PERSONA_TURN_TEMPLATE` | template: `{{persona}}` |
+| `step_turn` | `STEP_TURN_TEMPLATE` | template: `{{step_title}}`, `{{step_instructions}}` |
+| `evaluation_system` | `EVALUATION_SYSTEM_PROMPT` | system prompt |
+
+- `EDITABLE_PROMPTS` in `prompts.py` is the list, with each prompt's label,
+  description, default and variables. `GET /api/prompts` serves it, and the
+  editor prefills from it, so the defaults are only ever written here.
+- An experiment stores only the prompts it changed, as
+  `experiment_data.prompts` (`{id: text}`). Unedited experiments keep tracking
+  the defaults.
+- `resolve_prompts(overrides)` gives a run its prompts: the override where
+  there is a non-blank one, otherwise the default, capped at
+  `MAX_PROMPT_CHARS`. `run_evaluation` resolves once and hands the result to
+  the simulation, the evaluator and the export.
+- Templates are filled by `render_template`: only `{{name}}` placeholders the
+  code supplies are replaced; other braces are sent as written. The editor
+  warns when a required variable is missing, but doesn't block it.
+- The Summary sheet's **Prompts** section records the text every run used and
+  which prompts were custom.
+- Not editable: the questionnaire turn (`get_scale_turn`) and the evaluator's
+  request turns. Their structure is what the answers are parsed back from.
+
+A custom prompt is still the same for every request in a run, so the prompt
+cache works as before.
+
+---
+
 ## Adding or changing a prompt
 
 1. Put the text in `prompts.py` — as a `*_SYSTEM_PROMPT` constant if it is
@@ -200,6 +230,8 @@ weak context only.
 2. Import it where it is used. Never inline prompt text in `app.py`,
    `simulation.py` or `evaluate.py`.
 3. Add a row to the tables above.
+4. To make it editable per experiment, add it to `EDITABLE_PROMPTS` and read it
+   from the run's `resolve_prompts()` result instead of the constant.
 
 Where a prompt must return JSON, the shape is enforced at the call site by the
 structured-output schema in `llm.py` (`invoke_structured`), not by the prompt

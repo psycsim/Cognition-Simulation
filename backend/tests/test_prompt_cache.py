@@ -172,7 +172,7 @@ class RunCacheTests(unittest.TestCase):
         self.assertEqual(sum(t["prompt_tokens"] for t in tokens_ls), 100 * 10 + 2000)
         self.assertEqual(sum(t.get("cache_storage_token_seconds", 0) for t in tokens_ls), 5000.0)
 
-    def _evaluate(self, cache_created):
+    def _evaluate(self, cache_created, **kwargs):
         measure = {"title": "Clarity", "description": "Is it clear", "range": "1-5"}
         steps = [
             {"id": "a", "label": "Common", "instructions": "Do A", "measures": [measure]},
@@ -203,7 +203,7 @@ class RunCacheTests(unittest.TestCase):
                                   return_value={"write_tokens": 1500, "storage_token_seconds": 100.0}), \
                 mock.patch.object(evaluate, "invoke_structured", side_effect=fake_invoke), \
                 mock.patch.object(evaluate, "dataframe_to_excel", return_value="out.xlsx"):
-            _fn, tokens_ls = evaluate.evaluate(df, "gemini", steps)
+            _fn, tokens_ls = evaluate.evaluate(df, "gemini", steps, **kwargs)
         return created, requests, tokens_ls
 
     def test_evaluation_caches_the_whole_rubric_once(self):
@@ -241,6 +241,14 @@ class RunCacheTests(unittest.TestCase):
         self.assertEqual(len(rare), 1)
         self.assertIn("Is B clear", rare[0][1])
         self.assertEqual(sum(t["gemini_prompt_tokens"] for t in tokens_ls), 100 * 4)
+
+    def test_custom_evaluator_prompt_is_used_in_both_layouts(self):
+        for cache_created in (True, False):
+            created, requests, _tokens = self._evaluate(cache_created, system_prompt="Rate strictly.")
+            self.assertEqual(created[0][0][0].content, "Rate strictly.")
+            for _name, contents in requests:
+                self.assertEqual(contents[0], "Rate strictly.")
+
 
 if __name__ == "__main__":
     unittest.main()

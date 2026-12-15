@@ -1,13 +1,13 @@
 """
-This module provides functionality for evaluating AI model responses using both Gemini and GPT-4 models.
-It includes utilities for processing evaluation results and generating Excel reports with detailed metrics.
+Scores simulation responses against the study's measures with a second LLM
+pass, and writes the results workbook (Summary, Personas, Responses, Metrics).
 """
 
-import pandas as pd
 import concurrent.futures
-import os
+import logging
 from datetime import datetime
-from supabase import create_client, Client
+
+import pandas as pd
 
 from langchain_core.messages import SystemMessage, HumanMessage
 
@@ -16,13 +16,10 @@ from .llm import (
     create_prompt_cache,
     delete_prompt_cache,
     EvaluationMetrics,
-    get_llm,
-    DEFAULT_MODEL,
 )
 from .graph import is_measure_step, measure_items
 from .summary_sheet import write_summary_sheet
 from .prompts import (
-    get_persona_generation_user_prompt,
     EVALUATION_SYSTEM_PROMPT,
     get_evaluation_step_prompt,
     get_evaluation_user_prompt,
@@ -32,58 +29,7 @@ from .prompts import (
 )
 
 
-def generate_persona_from_attributes(sample, key_g, supabase_client=None):
-    """
-    Generate a persona using Gemini based on sample attributes when persona is 'NA'.
-    
-    Args:
-        sample (dict): Sample data containing attributes and persona
-        key_g (str): Gemini API key
-        supabase_client: Supabase client for database updates
-        
-    Returns:
-        str: Generated persona or original persona if not 'NA'
-    """
-    # Check if persona is 'NA'
-    if sample.get('persona', '').upper() != 'NA':
-        return sample.get('persona', '')
-    
-    # Extract attributes for persona generation
-    attributes = sample.get('attributes', [])
-    
-    # Build attributes description for the prompt
-    attributes_text = ""
-    for attr in attributes:
-        label = attr.get('label', '')
-        category = attr.get('category', '')
-        values = attr.get('values', [])
-        if values:
-            values_str = ', '.join(values)
-            attributes_text += f"- {label} ({category}): {values_str}\n"
-    
-    # Create prompt for persona generation
-    persona_prompt = get_persona_generation_user_prompt(attributes_text)
-
-    try:
-        llm = get_llm(DEFAULT_MODEL, temperature=0.7)
-        response = llm.invoke([HumanMessage(content=persona_prompt)])
-        generated_persona = response.content.strip()
-
-        # Update the sample in the database if supabase client is provided
-        if supabase_client and generated_persona:
-            try:
-                supabase_client.table("samples").update({
-                    "persona": generated_persona
-                }).eq("id", sample.get('id')).execute()
-            except Exception:
-                pass
-        
-        return generated_persona
-        
-    except Exception:
-        return sample.get('persona', '')
-
-
+logger = logging.getLogger(__name__)
 
 
 def dataframe_to_excel(df_response, df_gemini, steps=None, summary_spec=None):
@@ -226,13 +172,13 @@ def _format_measures_list(step):
     )
 
 
-def build_step_prefix(step_label, step):
+def build_step_prefix(step_label, step, system_prompt=EVALUATION_SYSTEM_PROMPT):
     """
     The messages an uncached evaluation of one step starts with: the rubric
     and that step's measures only. The response follows in its own turn.
     """
     return [
-        SystemMessage(content=EVALUATION_SYSTEM_PROMPT),
+        SystemMessage(content=system_prompt),
         HumanMessage(content=get_evaluation_step_prompt(
             _format_measures(step), step_label, step.get('instructions', ''),
             _format_measures_list(step),
@@ -250,7 +196,7 @@ def _scored_steps(steps):
     return scored
 
 
-def build_rubric_prefix(steps):
+def build_rubric_prefix(steps, system_prompt=EVALUATION_SYSTEM_PROMPT):
     """
     The messages every evaluation in a run starts with when the run's
     evaluation is cached as a whole: the rubric and every scored step's
@@ -261,7 +207,7 @@ def build_rubric_prefix(steps):
         for label, step in _scored_steps(steps)
     ]
     return [
-        SystemMessage(content=EVALUATION_SYSTEM_PROMPT),
+        SystemMessage(content=system_prompt),
         HumanMessage(content=get_evaluation_rubric_prompt(sections)),
     ]
 
@@ -276,7 +222,7 @@ def _is_blank(value):
 
 
 def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scale_answers=None,
-                rubric_cache=None, rubric_prefix=None):
+                rubric_cache=None, rubric_prefix=None, system_prompt=EVALUATION_SYSTEM_PROMPT):
     """
     Processes a single row by evaluating responses using Gemini model.
     
@@ -296,11 +242,11 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
             step's measures (build_step_prefix) and goes uncached.
         rubric_prefix (list, optional): build_rubric_prefix(steps), the
             messages rubric_cache holds.
+        system_prompt (str, optional): The rater's system prompt for the
+            uncached layout; the cached layout's is already in rubric_prefix.
 
     Returns:
-        tuple: Contains:
-            - dict: Gemini evaluation scores
-            - dict: Token usage statistics
+        tuple: (scores keyed by "{step_label}_{measure}", token usage dict)
     """
 
     scale_answers = scale_answers or {}
@@ -335,7 +281,6 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
         step_by_label[step.get('label', f'Step_{step_idx + 1}')] = step
 
     # Process each column individually
-    print(f"[process_row {row_idx}] len(df_row)={len(df_row)}, has_callback={progress_callback is not None}", flush=True)
     for col in range(1, len(df_row)):
         step_label = df_row.index[col]
         step_output = df_row.iloc[col]  # This is the actual output/response
@@ -365,7 +310,7 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
                     step_label, _format_measures_list(current_step), step_output
                 ))]
             else:
-                messages = build_step_prefix(step_label, current_step) + [
+                messages = build_step_prefix(step_label, current_step, system_prompt) + [
                     HumanMessage(content=get_evaluation_user_prompt(step_output)),
                 ]
 
@@ -408,9 +353,9 @@ def process_row(row_idx, df_row, steps, model_name, progress_callback=None, scal
     if progress_callback and len(df_row) <= 1:
         progress_callback()
 
-    return row_scores, None, all_token_usage
+    return row_scores, all_token_usage
 
-def _create_rubric_cache(df, steps, model_name):
+def _create_rubric_cache(df, steps, model_name, system_prompt=EVALUATION_SYSTEM_PROMPT):
     """
     Cache the run's whole rubric when it pays.
 
@@ -425,7 +370,7 @@ def _create_rubric_cache(df, steps, model_name):
     if uses < 2:
         return None, None
     try:
-        prefix = build_rubric_prefix(steps)
+        prefix = build_rubric_prefix(steps, system_prompt)
     except Exception:
         # A malformed measure is reported per row by process_row.
         return None, None
@@ -433,7 +378,7 @@ def _create_rubric_cache(df, steps, model_name):
 
 
 def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=None,
-             summary_spec=None):
+             summary_spec=None, system_prompt=EVALUATION_SYSTEM_PROMPT):
     """
     Evaluates multiple rows in parallel using threading and combines the results into a DataFrame.
 
@@ -445,6 +390,8 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
         scale_answers (list, optional): Per-row answers to the measure nodes,
             in the same order as `df`, as returned by `baseline_prompt`.
         summary_spec (dict, optional): Run details for the export's Summary sheet.
+        system_prompt (str, optional): The rater's system prompt - the
+            experiment's own, or EVALUATION_SYSTEM_PROMPT. Static for the run.
 
     Returns:
         tuple: Contains:
@@ -496,21 +443,17 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
     num_cols_per_row = max(1, df.shape[1] - 1)  # exclude first column (seed/persona)
     total_units = df.shape[0] * num_cols_per_row
 
-    # Debug: verify we have work to do and callback is passed
-    print(f"[evaluate] df.shape={df.shape}, total_units={total_units}, has_callback={progress_callback is not None}", flush=True)
-
     # Process rows in parallel using ThreadPoolExecutor
     # progress_callback is called per column inside process_row for more frequent updates
     max_workers = 2
     # Keyed by row, not by finishing order: a row's scores have to stay with
     # the persona that produced them, and the threads finish out of order.
-    results_gemini = [None] * df.shape[0]
-    results_gpt4 = []
+    results = [None] * df.shape[0]
     tokens_ls = []
 
     # One prompt cache for the run, holding the rubric and every scored
     # step's measures, when it is long enough to cache.
-    rubric_cache, rubric_prefix = _create_rubric_cache(df, steps, model_name)
+    rubric_cache, rubric_prefix = _create_rubric_cache(df, steps, model_name, system_prompt)
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -518,22 +461,18 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
                 executor.submit(
                     process_row, idx, df.iloc[idx], steps, model_name, progress_callback,
                     (scale_answers or [])[idx] if scale_answers and idx < len(scale_answers) else None,
-                    rubric_cache, rubric_prefix,
+                    rubric_cache, rubric_prefix, system_prompt,
                 ): idx
                 for idx in range(df.shape[0])
             }
 
             for future in concurrent.futures.as_completed(futures):
                 try:
-                    result = future.result()
-                    results_gemini[futures[future]] = result[0]
-                    # Handle None GPT-4 results since evaluation is commented out
-                    gpt4_result = result[1]
-                    if gpt4_result is not None:
-                        results_gpt4.append(gpt4_result)
-                    tokens_ls.append(result[2])
+                    row_scores, row_tokens = future.result()
+                    results[futures[future]] = row_scores
+                    tokens_ls.append(row_tokens)
                 except Exception:
-                    pass
+                    logger.exception("Evaluation of row %s failed; leaving it out", futures[future])
     finally:
         cache_cost = delete_prompt_cache(rubric_cache)
 
@@ -548,13 +487,9 @@ def evaluate(df, model_name, steps=None, progress_callback=None, scale_answers=N
             'cache_storage_token_seconds': cache_cost['storage_token_seconds'],
         })
 
-    # Convert results to DataFrames
-
     # A row whose evaluation raised is left out rather than shifting the rest.
-    results_df_gemini = pd.DataFrame([row for row in results_gemini if row is not None])
-    # Create empty DataFrame for GPT-4 since evaluation is commented out
+    results_df = pd.DataFrame([row for row in results if row is not None])
 
-    # Generate Excel report
-    excel_file = dataframe_to_excel(df, results_df_gemini, steps, summary_spec)
+    excel_file = dataframe_to_excel(df, results_df, steps, summary_spec)
 
     return excel_file, tokens_ls

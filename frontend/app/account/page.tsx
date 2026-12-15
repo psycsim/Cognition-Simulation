@@ -387,7 +387,7 @@ export default function AccountPage() {
 
   if (isGuest) {
     return (
-      <AppLayout currentPage="account" headerTitle="" userData={null}>
+      <AppLayout currentPage="account" userData={null}>
         <SubHeader title="Account" description="You're using Psycsim as a guest" />
         <div className="p-6">
           <div className="max-w-lg bg-white border border-gray-200 rounded-xl p-6">
@@ -441,7 +441,7 @@ export default function AccountPage() {
   };
 
   return (
-    <AppLayout currentPage="account" headerTitle="" userData={userData}>
+    <AppLayout currentPage="account" userData={userData}>
       <SubHeader title="Account Settings" description="Manage your profile and billing" />
 
       <div className="flex-1 p-8 bg-gray-100 overflow-y-auto">

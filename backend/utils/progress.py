@@ -71,7 +71,6 @@ def create_progress_updater(
                 return
             try:
                 client = _get_client()
-                print(f"[progress] Writing progress: {pct_to_write}", flush=True)
                 client.table("experiments").update({"progress": pct_to_write}).eq("experiment_id", uuid).execute()
             except Exception:
                 pass  # Don't fail evaluation on progress write errors

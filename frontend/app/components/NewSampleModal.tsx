@@ -8,7 +8,6 @@ import {
   continuousBounds,
   isContinuous,
   type Attribute,
-  type AttributeOption,
 } from "../data/attributeCatalog";
 import DistributionEditor from "./DistributionEditor";
 import {

@@ -216,7 +216,7 @@ export default function AnalysisPage() {
   }
 
   return (
-    <AppLayout currentPage="analysis" headerTitle="" userData={userData}>
+    <AppLayout currentPage="analysis" userData={userData}>
       <SubHeader
         title="Analysis"
         description="Explore datasets with customizable bar charts."

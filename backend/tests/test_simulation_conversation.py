@@ -8,7 +8,13 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from utils import simulation
 from utils.llm import BaseResponse, EvaluationMetrics
-from utils.prompts import PARTICIPANT_SYSTEM_PROMPT
+from utils.prompts import (
+    EVALUATION_SYSTEM_PROMPT,
+    PARTICIPANT_SYSTEM_PROMPT,
+    customized_prompt_ids,
+    render_template,
+    resolve_prompts,
+)
 
 
 def _fake_invoke(calls):
@@ -35,12 +41,14 @@ class ConversationTests(unittest.TestCase):
         }
         self.df = pd.DataFrame([{}], columns=["First", "Scale", "Second"])
 
-    def _run(self, path):
+    def _run(self, path, prompts=None):
         calls = []
+        system_prompt = (prompts or resolve_prompts())["participant_system"]
         with mock.patch.object(simulation, "invoke_structured", side_effect=_fake_invoke(calls)):
             row, tokens = simulation.process_row_with_chat(
-                0, self.df, {}, "gemini", PARTICIPANT_SYSTEM_PROMPT, {"Age": "42"},
+                0, self.df, {}, "gemini", system_prompt, {"Age": "42"},
                 path, self.steps, study_introduction="Imagine a shop.",
+                prompts=prompts,
             )
         return calls, row, tokens
 
@@ -63,11 +71,11 @@ class ConversationTests(unittest.TestCase):
         self.assertIn("Imagine a shop.", last[1][1])
         self.assertNotIn("Age: 42", last[1][1])
         self.assertIn("Age: 42", last[2][1])
-        self.assertIn("CURRENT STEP: FIRST", last[2][1])
+        self.assertIn("CURRENT STEP: First", last[2][1])
         self.assertEqual(sum("Imagine a shop." in c for _, c in last), 1)
         # The scale's answers come back as a readable model turn.
         self.assertIn("I like it: 5", last[5][1])
-        self.assertIn("CURRENT STEP: SECOND", last[6][1])
+        self.assertIn("CURRENT STEP: Second", last[6][1])
         self.assertEqual(row["First"], "answer 1")
         self.assertEqual(row["Second"], "answer 3")
 
@@ -85,6 +93,42 @@ class ConversationTests(unittest.TestCase):
         _calls, _row, tokens = self._run(["a", "b"])
         self.assertEqual(tokens["prompt_tokens"], 200)
         self.assertEqual(tokens["cached_tokens"], 80)
+
+
+    def test_custom_prompts_reach_the_model(self):
+        prompts = resolve_prompts({
+            "participant_system": "Be the persona.",
+            "study_introduction_turn": "Intro: {{study_introduction}}",
+            "persona_turn": "Persona: {{persona}}",
+            "step_turn": "[{{step_title}}] {{step_instructions}} {keep these braces}",
+        })
+        calls, _row, _tokens = self._run(["a", "b"], prompts)
+        last = calls[-1]
+        self.assertEqual(last[0], (SystemMessage, "Be the persona."))
+        self.assertEqual(last[1][1], "Intro: Imagine a shop.")
+        self.assertEqual(last[2][1], "Persona: a person with Age: 42\n\n[First] Do A {keep these braces}")
+        self.assertEqual(last[4][1], "[Second] Do B {keep these braces}")
+
+
+class PromptResolutionTests(unittest.TestCase):
+    def test_defaults_when_nothing_is_overridden(self):
+        prompts = resolve_prompts(None)
+        self.assertEqual(prompts["participant_system"], PARTICIPANT_SYSTEM_PROMPT)
+        self.assertEqual(prompts["evaluation_system"], EVALUATION_SYSTEM_PROMPT)
+        self.assertEqual(customized_prompt_ids(prompts), [])
+
+    def test_blank_or_unknown_overrides_are_ignored(self):
+        prompts = resolve_prompts({"participant_system": "   ", "made_up": "x", "step_turn": 7})
+        self.assertEqual(prompts, resolve_prompts())
+        self.assertNotIn("made_up", prompts)
+
+    def test_overrides_are_capped_and_reported(self):
+        prompts = resolve_prompts({"evaluation_system": "x" * 50000})
+        self.assertEqual(len(prompts["evaluation_system"]), 20000)
+        self.assertEqual(customized_prompt_ids(prompts), ["evaluation_system"])
+
+    def test_unknown_placeholders_are_left_alone(self):
+        self.assertEqual(render_template("{{a}} {{b}} {c}", a=1), "1 {{b}} {c}")
 
 
 if __name__ == "__main__":

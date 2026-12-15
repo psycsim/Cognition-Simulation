@@ -1,60 +1,43 @@
-# Cognition Simulation Frontend
+# Psycsim Frontend
 
-A Next.js-based frontend application for building and evaluating cognitive processes, deployed on Vercel.
+Next.js 14 (App Router, TypeScript, Tailwind, React Flow) app for building and
+running simulated psychology studies. Deployed on Vercel. See the
+[root README](../README.md) for how the whole system fits together.
 
-## Overview
+## Layout
 
-This application provides a user interface for creating cognitive workflows, defining evaluation criteria, and visualizing simulation results. It interacts with the backend service to run simulations and fetches data from Supabase.
+- `app/<page>/page.tsx`: the pages: `dashboard`, `samples`, `measures`,
+  `simulation` (the step-graph builder), `account`, and the sign-in landing page
+  at `app/page.tsx`. `analysis` exists but is currently redirected to the
+  dashboard in `next.config.mjs`.
+- `app/components/layout/`: the shared `AppLayout`, `Sidebar` and `SubHeader`.
+  The sidebar's expanded/collapsed choice is kept in `localStorage`.
+- `app/components/react-flow*`: the step-graph editor (step, measure and edge
+  components).
+- `app/utils/`: Supabase access (`db.ts`, which also routes guest sessions to an
+  in-tab store), guest mode, credits/billing, the step-graph maths
+  (`stepGraph.ts`) and sample distributions.
+- `components/ui/`: shadcn/ui primitives.
 
-## Features
-
-- Visual cognitive process builder with a drag-and-drop interface
-- Dynamic step and criteria management
-- CSV upload for process creation
-- Simulation status indicators
-- User authentication with Google
-- Responsive design for various screen sizes
-
-## Key Components
-
-- `CognitiveProcess`: Allows users to define the steps of a cognitive process.
-- `EvaluationCriteria`: Enables the selection and creation of evaluation metrics.
-- `ActionButtons`: Provides controls for submitting, downloading, and resetting simulations.
-- `CognitiveFlow`: A React Flow-based component for visualizing the cognitive process.
-
-## Environment Variables
-
-Required environment variables:
+## Environment variables
 
 - `NEXT_PUBLIC_SUPABASE_URL`: Supabase project URL
 - `NEXT_PUBLIC_SUPABASE_ANON_KEY`: Supabase anonymous API key
-- `NEXT_PUBLIC_GCP_TOKEN`: Authentication token for backend requests in production.
-- `NEXT_PUBLIC_DEV`: Set to 'development' for local development.
+- `NEXT_PUBLIC_GOOGLE_CLIENT_ID`: Google One Tap client ID
+- `NEXT_PUBLIC_DEV`: set to `development` to call the local backend at
+  `http://127.0.0.1:5000`
 
 ## Development
 
-1.  Install dependencies:
-    ```bash
-    npm install
-    ```
+```bash
+npm install
+npm run dev
+```
 
-2.  Run the development server:
-    ```bash
-    npm run dev
-    ```
+Then open [http://localhost:3000](http://localhost:3000).
 
-    Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Type-check with `npx tsc --noEmit`.
 
 ## Deployment
 
-The application is deployed on Vercel. The deployment is automatically triggered by pushes to the main branch of the GitHub repository.
-
-## Dependencies
-
-Key dependencies include:
-- Next.js 14.2.5
-- React 18
-- Tailwind CSS 3.4.1
-- Supabase.js
-- React Flow
-- PapaParse for CSV parsing
+Vercel deploys automatically on pushes to `main`.

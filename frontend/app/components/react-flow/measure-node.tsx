@@ -27,7 +27,6 @@ export interface MeasureNodeData {
   height?: number
   onDelete: (id: string) => void
   onTitleChange: (id: string, title: string) => void
-  onTitleBlur?: () => void
   onMeasureNodeSelect: (id: string, measureId: string | null) => void
   onRequestAddMeasure?: (id: string) => void
   onResize?: (id: string, width: number, height: number) => void
@@ -119,7 +118,6 @@ const MeasureNode = memo(({ id, data, selected }: NodeProps) => {
             <Input
               value={(data as any).title || ''}
               onChange={(e) => (data as any).onTitleChange(id, e.target.value)}
-              onBlur={() => (data as any).onTitleBlur?.()}
               placeholder={measure ? measure.title : "Click to add a name..."}
               readOnly={readOnly}
               className={`text-base ${readOnly ? 'bg-gray-100 cursor-not-allowed' : ''}`}
