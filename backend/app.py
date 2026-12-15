@@ -459,11 +459,15 @@ def run_evaluation(uuid, data, model_name, jwt=None, sink=None):
         total_prompt_input_token = sum(token_dict.get('prompt_tokens', 0) for token_dict in (prompt_tokens or []))
         total_prompt_output_token = sum(token_dict.get('response_tokens', 0) for token_dict in (prompt_tokens or []))
         total_prompt_total_token = sum(token_dict.get('total_tokens', 0) for token_dict in (prompt_tokens or []))
+        total_prompt_cached_token = sum(token_dict.get('cached_tokens', 0) for token_dict in (prompt_tokens or []))
+        prompt_cache_storage = sum(token_dict.get('cache_storage_token_seconds', 0) for token_dict in (prompt_tokens or []))
 
         # Calculate total token usage for evaluation
         total_eval_input_token = sum(token_dict.get('gemini_prompt_tokens', 0) for token_dict in (eval_tokens or []))
         total_eval_output_token = sum(token_dict.get('gemini_response_tokens', 0) for token_dict in (eval_tokens or []))
         total_eval_total_token = sum(token_dict.get('gemini_total_tokens', 0) for token_dict in (eval_tokens or []))
+        total_eval_cached_token = sum(token_dict.get('gemini_cached_tokens', 0) for token_dict in (eval_tokens or []))
+        eval_cache_storage = sum(token_dict.get('cache_storage_token_seconds', 0) for token_dict in (eval_tokens or []))
 
         # Store token usage and cost
         total_tokens = total_prompt_total_token + total_eval_total_token
@@ -473,8 +477,20 @@ def run_evaluation(uuid, data, model_name, jwt=None, sink=None):
             total_eval_input_token,
             total_eval_output_token,
             model_name=model_name,
+            prompt_cached=total_prompt_cached_token,
+            eval_cached=total_eval_cached_token,
+            prompt_cache_storage=prompt_cache_storage,
+            eval_cache_storage=eval_cache_storage,
         )
         total_cost = prompt_cost + eval_cost
+        # Cached tokens are a subset of the input counts recorded below; they
+        # lower the cost, and the caches' write tokens (counted as input) and
+        # storage are added to it. Logged so the cache hit rate can be watched.
+        logger.info(
+            "Run %s cache hits: simulation %d/%d input tokens, evaluation %d/%d",
+            uuid, total_prompt_cached_token, total_prompt_input_token,
+            total_eval_cached_token, total_eval_input_token,
+        )
         sink.record_tokens({
             "prompt_input_token": total_prompt_input_token,
             "prompt_output_token": total_prompt_output_token,
@@ -729,15 +745,16 @@ class GenerateSteps(Resource):
                     prompt_count = usage_meta["input_tokens"]
                     output_count = usage_meta["output_tokens"]
                     total_count = usage_meta["total_tokens"]
+                    cached_count = usage_meta["cached_tokens"]
                     auth_header = request.headers.get("Authorization")
                     jwt = auth_header.split("Bearer ")[1] if auth_header and auth_header.startswith("Bearer ") else None
                     supabase_client = get_supabase_client(jwt)
                     # Guests (no verified account) are never recorded.
                     user_id = verified_user_id
                     if user_id is None:
-                        logger.info(f"[{request_id}] Guest generate_steps cost ${compute_cost(prompt_count, output_count, DEFAULT_MODEL):.6f}")
+                        logger.info(f"[{request_id}] Guest generate_steps cost ${compute_cost(prompt_count, output_count, DEFAULT_MODEL, cached_count):.6f}")
                     if user_id is not None:
-                        gen_prompt_cost = compute_cost(prompt_count, output_count, DEFAULT_MODEL)
+                        gen_prompt_cost = compute_cost(prompt_count, output_count, DEFAULT_MODEL, cached_count)
                         token_row_id = str(uuid.uuid4())
                         supabase_client.table("tokens").insert({
                             "id": token_row_id,
@@ -1168,13 +1185,16 @@ class ParsePDF(Resource):
                 llm = get_llm(DEFAULT_MODEL, temperature=0.2)
                 lc_response = llm.invoke([
                     SystemMessage(content=PARSE_PDF_SYSTEM_PROMPT),
+                    # The PDF goes before the text, which carries the filename:
+                    # the same paper parsed again then shares its whole
+                    # prefix and can be served from Gemini's implicit cache.
                     HumanMessage(content=[
-                        {"type": "text", "text": get_parse_pdf_user_prompt(filename)},
                         {
                             "type": "media",
                             "mime_type": "application/pdf",
                             "data": encoded_pdf,
                         },
+                        {"type": "text", "text": get_parse_pdf_user_prompt(filename)},
                     ]),
                 ])
                 raw_content = lc_response.content
@@ -1193,15 +1213,16 @@ class ParsePDF(Resource):
                     prompt_count = usage_meta["input_tokens"]
                     output_count = usage_meta["output_tokens"]
                     total_count = usage_meta["total_tokens"]
+                    cached_count = usage_meta["cached_tokens"]
                     auth_header = request.headers.get("Authorization")
                     jwt = auth_header.split("Bearer ")[1] if auth_header and auth_header.startswith("Bearer ") else None
                     supabase_client = get_supabase_client(jwt)
                     # Guests (no verified account) are never recorded.
                     user_id = verified_user_id
                     if user_id is None:
-                        logger.info(f"[{request_id}] Guest parse_pdf cost ${compute_cost(prompt_count, output_count, DEFAULT_MODEL):.6f}")
+                        logger.info(f"[{request_id}] Guest parse_pdf cost ${compute_cost(prompt_count, output_count, DEFAULT_MODEL, cached_count):.6f}")
                     if user_id is not None:
-                        parse_prompt_cost = compute_cost(prompt_count, output_count, DEFAULT_MODEL)
+                        parse_prompt_cost = compute_cost(prompt_count, output_count, DEFAULT_MODEL, cached_count)
                         token_row_id = str(uuid.uuid4())
                         supabase_client.table("tokens").insert({
                             "id": token_row_id,

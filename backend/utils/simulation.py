@@ -11,19 +11,24 @@ import json
 import concurrent.futures
 import random
 
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
-from .llm import invoke_structured, BaseResponse, EvaluationMetrics
+from .llm import (
+    invoke_structured,
+    create_prompt_cache,
+    delete_prompt_cache,
+    BaseResponse,
+    EvaluationMetrics,
+)
 from .graph import assign_persona_paths, is_measure_step, measure_items
 from .personas import personas
 from .prompts import (
-    BASELINE_SYSTEM_PROMPT,
-    SCALE_SYSTEM_PROMPT,
+    PARTICIPANT_SYSTEM_PROMPT,
     format_anchor_points,
-    get_baseline_persona_preamble,
-    get_baseline_first_column_user_prompt,
-    get_baseline_subsequent_column_user_prompt,
-    get_scale_user_prompt
+    get_study_introduction_turn,
+    get_persona_block,
+    get_step_turn,
+    get_scale_turn,
 )
 
 
@@ -141,26 +146,50 @@ def persona_dict_to_string(persona):
     return str(persona)
 
 
-def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, persona,
-                          path_step_ids=None, steps_by_id=None, study_introduction=""):
+def build_shared_prefix(system_prompt, study_introduction=""):
     """
-    Process a single row of data using the Gemini AI model with chat-based interaction.
+    The messages every persona's conversation in a run starts with.
+
+    They are identical across personas, so the run stores them once as an
+    explicit prompt cache and each request reads them at the cached rate.
+    """
+    prefix = [SystemMessage(content=system_prompt)]
+    intro_turn = get_study_introduction_turn(study_introduction)
+    if intro_turn:
+        prefix.append(HumanMessage(content=intro_turn))
+    return prefix
+
+
+def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, persona,
+                          path_step_ids=None, steps_by_id=None, study_introduction="",
+                          prompt_cache=None):
+    """
+    Run one persona through its path as a single multi-turn conversation.
 
     Under a branching design each persona travels exactly one path through the
     graph, so this only runs the steps on that persona's path. Columns for
     steps the persona never reached are left blank.
+
+    Each step is a user turn and each answer a model turn, and earlier turns
+    are never rewritten, so every request is the previous request plus one
+    answer and one new step. The conversation opens with the run's shared
+    prefix (build_shared_prefix); when the run has cached it, every request
+    reads that part at the cached rate.
 
     Args:
         row_idx (int): Index of the row to process
         df (pd.DataFrame): DataFrame containing the data to process
         prompt (list): List containing prompt configuration and steps
         model_name (str): LLM model identifier (e.g. "gemini-2.0-flash")
-        system_prompt (str): System-level instructions for the AI model
+        system_prompt (str): System-level instructions for the AI model. Must
+            be the same for every step, or the cached prefix breaks.
         persona (dict or str): The persona to use for this row (can be dict or string)
         path_step_ids (list): Ids of the steps this persona travels, in order
         steps_by_id (dict): Step id -> step dict
         study_introduction (str): Participant-facing study introduction, stated
-            once in the first prompt and carried through the rest of the path
+            once at the top of the conversation
+        prompt_cache (PromptCache, optional): The run's cache of the shared
+            prefix, from create_prompt_cache. None sends requests uncached.
 
     Returns:
         tuple: (row_data, tokens_dict) where:
@@ -186,21 +215,40 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
     steps_by_id = steps_by_id or {}
     path_step_ids = path_step_ids or []
 
-    # The persona and the study introduction open every step's prompt: the model
-    # is called statelessly per step, so it only knows what each prompt carries.
-    preamble = get_baseline_persona_preamble(persona_str, study_introduction)
-
-    # Every step this persona has already answered, in the order it answered
-    # them. Replayed in full on each later step so the next answer is
-    # conditional on this persona's own run rather than the instructions alone.
-    path_history = []
+    # The conversation so far. It opens with the run's shared prefix (system
+    # prompt and study introduction), then the persona leads the first step's
+    # user turn; after that each step adds one user turn and its answer one
+    # model turn.
+    conversation = build_shared_prefix(system_prompt, study_introduction)
+    opening = get_persona_block(persona_str)
 
     # Initialize token usage tracking
     tokens_dict = {
         'prompt_tokens': 0,
         'response_tokens': 0,
-        'total_tokens': 0
+        'total_tokens': 0,
+        'cached_tokens': 0,
     }
+
+    def ask(turn_text, schema, temperature):
+        """Send one turn on this persona's conversation and count its tokens."""
+        nonlocal opening
+        conversation.append(HumanMessage(content=opening + turn_text))
+        opening = ""
+        parsed, usage = invoke_structured(
+            model_name, schema, conversation, temperature=temperature,
+            cache=prompt_cache,
+        )
+        tokens_dict['prompt_tokens'] += usage['input_tokens']
+        tokens_dict['response_tokens'] += usage['output_tokens']
+        tokens_dict['total_tokens'] += usage['total_tokens']
+        tokens_dict['cached_tokens'] += usage['cached_tokens']
+        return parsed
+
+    def remember(answer_text):
+        """Record the answer as this persona's model turn."""
+        # Gemini rejects an empty model turn, so a blank answer is marked.
+        conversation.append(AIMessage(content=answer_text or "(no answer)"))
 
     # Answers to the scales on this path, keyed "{label}_{item}". Carried out
     # of here on a non-column key so the DataFrame still has exactly one column
@@ -219,7 +267,7 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
 
         # A measure node puts a scale to the persona rather than asking it to
         # do something in its own words: one answer per item, and those
-        # answers join the history the later steps are conditioned on.
+        # answers stay in the conversation the later steps are conditioned on.
         if is_measure_step(matching_step):
             measure = (matching_step.get('measures') or [{}])[0] or {}
             items = measure_items(matching_step)
@@ -227,27 +275,17 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
                 # Nothing to ask - validation already reported this.
                 continue
 
-            llm_prompt = get_scale_user_prompt(
-                preamble,
-                path_history,
-                col_name,
-                instructions,
-                str(measure.get('citation') or ''),
-                format_anchor_points(measure),
-                items,
+            parsed = ask(
+                get_scale_turn(
+                    col_name,
+                    instructions,
+                    str(measure.get('citation') or ''),
+                    format_anchor_points(measure),
+                    items,
+                ),
+                EvaluationMetrics,
+                temperature,
             )
-
-            messages = [
-                SystemMessage(content=SCALE_SYSTEM_PROMPT),
-                HumanMessage(content=llm_prompt),
-            ]
-            parsed, usage = invoke_structured(
-                model_name, EvaluationMetrics, messages, temperature=temperature
-            )
-
-            tokens_dict['prompt_tokens'] += usage['input_tokens']
-            tokens_dict['response_tokens'] += usage['output_tokens']
-            tokens_dict['total_tokens'] += usage['total_tokens']
 
             answers = _match_scale_answers(items, measure.get('desiredValues'), parsed)
             summary = _format_scale_summary(answers)
@@ -255,59 +293,35 @@ def process_row_with_chat(row_idx, df, prompt, model_name, system_prompt, person
             row_data[col_name] = summary
             for item, value, _label in answers:
                 scale_answers[f"{col_name}_{item}"] = value
-            path_history.append({
-                'label': col_name,
-                'instructions': instructions,
-                'response': summary,
-            })
+            remember(summary)
             continue
 
-        # The first step on the path has no history to condition on; every step
-        # after it replays the parent steps this persona actually went through.
-        if not path_history:
-            llm_prompt = get_baseline_first_column_user_prompt(
-                persona_str, col_name, instructions, study_introduction
-            )
-        else:
-            llm_prompt = get_baseline_subsequent_column_user_prompt(
-                preamble,
-                path_history,
-                col_name,
-                instructions
-            )
+        parsed = ask(get_step_turn(col_name, instructions), BaseResponse, temperature)
 
-        # Invoke the LLM with structured output via LangChain
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=llm_prompt),
-        ]
-        parsed, usage = invoke_structured(
-            model_name, BaseResponse, messages, temperature=temperature
-        )
-
-        # Track token usage
-        tokens_dict['prompt_tokens'] += usage['input_tokens']
-        tokens_dict['response_tokens'] += usage['output_tokens']
-        tokens_dict['total_tokens'] += usage['total_tokens']
-
-        # Process the response
         if parsed is not None:
             response = parsed.response
         else:
             response = "Error processing row ignore in simulation"
 
         row_data[col_name] = response
-        path_history.append({
-            'label': col_name,
-            'instructions': instructions,
-            'response': response,
-        })
+        remember(response)
 
     # Add persona information to the row data (store the original persona, not the string version)
     row_data['persona'] = persona
     row_data['__scale'] = scale_answers
 
     return row_data, tokens_dict
+
+
+def cache_usage_entry(cache_cost):
+    """A token-usage entry for a prompt cache's own write and storage."""
+    return {
+        'prompt_tokens': cache_cost['write_tokens'],
+        'response_tokens': 0,
+        'total_tokens': cache_cost['write_tokens'],
+        'cached_tokens': 0,
+        'cache_storage_token_seconds': cache_cost['storage_token_seconds'],
+    }
 
 
 def baseline_prompt(prompt, model_name, sample=None, progress_callback=None,
@@ -328,8 +342,8 @@ def baseline_prompt(prompt, model_name, sample=None, progress_callback=None,
             - final_df (pd.DataFrame): DataFrame containing all processed responses
             - tokens_ls (list): List of token usage dictionaries for each row
     """
-    # System-level instructions for the AI model
-    system_prompt = BASELINE_SYSTEM_PROMPT
+    # System-level instructions for the AI model, shared by steps and scales
+    system_prompt = PARTICIPANT_SYSTEM_PROMPT
 
     seed = prompt['seed']
     iterations = prompt['iters']
@@ -405,28 +419,47 @@ def baseline_prompt(prompt, model_name, sample=None, progress_callback=None,
 
         df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
 
+    # Every persona's conversation opens with the same system prompt and study
+    # introduction. Store that once as a prompt cache when it is long enough
+    # to qualify; otherwise create_prompt_cache returns None and requests go
+    # uncached.
+    total_requests = sum(len(persona_paths.get(i, [])) for i in range(iterations))
+    prompt_cache = create_prompt_cache(
+        model_name,
+        build_shared_prefix(system_prompt, study_introduction),
+        expected_uses=total_requests,
+    )
+
     # Process rows in parallel
     results = []
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-        futures = {
-            executor.submit(
-                process_row_with_chat, row_idx, df, prompt, model_name, system_prompt,
-                selected_personas[row_idx], persona_paths.get(row_idx, []), step_lookup,
-                study_introduction
-            ): row_idx
-            for row_idx in range(df.shape[0])
-        }
-        tokens_ls = []
+    tokens_ls = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            futures = {
+                executor.submit(
+                    process_row_with_chat, row_idx, df, prompt, model_name, system_prompt,
+                    selected_personas[row_idx], persona_paths.get(row_idx, []), step_lookup,
+                    study_introduction, prompt_cache
+                ): row_idx
+                for row_idx in range(df.shape[0])
+            }
 
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                row_data, tokens_dict = future.result()
-                results.append(row_data)
-                tokens_ls.append(tokens_dict)
-                if progress_callback:
-                    progress_callback()
-            except Exception:
-                pass
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    row_data, tokens_dict = future.result()
+                    results.append(row_data)
+                    tokens_ls.append(tokens_dict)
+                    if progress_callback:
+                        progress_callback()
+                except Exception:
+                    pass
+    finally:
+        cache_cost = delete_prompt_cache(prompt_cache)
+
+    # The cache's own write and storage are billed on top of the requests
+    # that read it, so they are reported as one more usage entry.
+    if prompt_cache is not None:
+        tokens_ls.append(cache_usage_entry(cache_cost))
 
     # Lift the scale answers off before the frame is built, in the same order
     # the rows were collected, so scale_answers[i] belongs to row i whichever

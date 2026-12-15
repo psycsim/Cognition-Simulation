@@ -122,41 +122,36 @@ VALIDATION: Before returning your response, verify that:
 - If no study title was provided in the context, you have included a "title" field with a concise study title (3-8 words) that describes the study"""
 
 
-# System prompt for the baseline simulation (from utils/simulation.py - baseline_prompt)
-BASELINE_SYSTEM_PROMPT = """You are role-playing a single human participant in a psychology study on cognitive processes. You will be given a persona, the study introduction, every step of the study you have already completed together with the answers you gave, and one current step to complete.
+# System prompt for every simulation call (from utils/simulation.py -
+# process_row_with_chat). One persona's run is one multi-turn conversation, and
+# steps and questionnaires share this one system prompt, so every request on a
+# path starts with exactly the bytes of the request before it. Together with the
+# study introduction it is the prefix a run stores as an explicit prompt cache.
+# Keep it static: anything that varies per run belongs in a user turn.
+PARTICIPANT_SYSTEM_PROMPT = """You are role-playing a single human participant in a psychology study on cognitive processes. The first messages give you the study introduction and your persona. After that, each researcher message sets one step, and your earlier replies are the answers you gave at the earlier steps.
 
 How to answer:
 - Stay in character as the persona for the whole study. Answer as that person would - with their knowledge, vocabulary, reasoning ability, and blind spots - not as a neutral or expert assistant.
 - Your answers are one continuous run through the study, so each answer is conditional on the ones before it. Build on what you already said, stay consistent with it, and only revise an earlier position if the current step asks you to reconsider.
-- Complete the CURRENT step only. Do the task it asks for - produce the judgement, list, rating, choice or description it requests. Do not preview later steps, and do not repeat, summarize or rephrase your earlier answers except where the current step needs them.
+- Complete ONLY the step in the latest message. Do the task it asks for - produce the judgement, list, rating, choice or description it requests. Do not preview later steps, and do not repeat, summarize or rephrase your earlier answers except where the current step needs them.
 - Never restate or paraphrase the instructions back, never comment on the study or on being an AI, and never explain what you are about to do. Give the answer itself.
 - Use judgement that is highly critical, focusing on direct and well-established semantic links, and disregard superficial or weak connections.
-- Respond with plain text only: one continuous paragraph, no newline characters, no bullet points, no headings, no labels, no markdown."""
+- Respond with plain text only: one continuous paragraph, no newline characters, no bullet points, no headings, no labels, no markdown. A questionnaire states its own answer format; follow that instead."""
 
 
-# System prompt for evaluation (from utils/evaluate.py - process_row)
-def get_evaluation_system_prompt(measures: str) -> str:
-    """
-    Generate the evaluation system prompt with specific measures.
-    
-    Args:
-        measures: Formatted string containing measure descriptions, ranges, and reference points
-    
-    Returns:
-        str: Complete system prompt for evaluation
-    """
-    return f"""# Instruction
+# System prompt for evaluation (from utils/evaluate.py - process_row).
+# Static on purpose: it is identical on every evaluation call. With a step's
+# measures (get_evaluation_step_prompt) it forms the prefix every persona's
+# evaluation for that step shares, which is stored as an explicit prompt cache.
+EVALUATION_SYSTEM_PROMPT = """# Instruction
 You are an expert evaluator. Your task is to evaluate the quality of responses based on specific simulation steps and their associated measures.
 
 You will be provided with:
 1. The simulation step title and instructions
 2. The actual response/output for that step
-3. Specific measures with their ranges and reference points for evaluation
+3. The measures for that step, with their ranges and reference points
 
 Your task is to evaluate how well the response aligns with the step requirements and meets the specified measures.
-
-# Measures used for evaluation
-{measures}
 
 ## Scoring Rubric - CRITICAL INSTRUCTIONS
 
@@ -351,180 +346,84 @@ def get_generate_steps_user_prompt(user_prompt: str, title: str = '', introducti
     return prompt
 
 
-# Persona/study preamble shared by every step of a baseline run
-# (from utils/simulation.py - process_row_with_chat)
-def get_baseline_persona_preamble(persona_str: str, study_introduction: str = "") -> str:
-    """
-    Build the block that opens every step prompt on a persona's path.
+# The simulation prompts below build the user turns of one persona's
+# conversation (from utils/simulation.py - process_row_with_chat):
+#
+#   system:  PARTICIPANT_SYSTEM_PROMPT                    } the same for every
+#   user:    get_study_introduction_turn(...)  (if any)   } persona in a run
+#   user:    get_persona_block(...) + first step or questionnaire turn
+#   model:   answer 1
+#   user:    get_step_turn(...) / get_scale_turn(...)
+#   model:   answer 2
+#   ...
+#
+# Earlier turns are never rewritten, so each request extends the last one. The
+# first two entries are identical across personas, so a run stores them once as
+# an explicit prompt cache (utils.llm.create_prompt_cache) when they are long
+# enough, and every request reads them at the cached rate.
 
-    This is the persona's identity and the researcher's setup. It is built once
-    per row and prepended to every step so the persona and the study material
-    stay in context for the whole path - the model is called statelessly per
-    step, so anything left out here is genuinely unknown to it.
+def get_study_introduction_turn(study_introduction: str = "") -> str:
+    """
+    Build the user turn that gives the participant the study introduction.
+
+    Sent once, before the persona, as a turn of its own: it is the same for
+    every persona in a run, so together with the system prompt it forms the
+    prefix the run's prompt cache holds.
 
     Args:
-        persona_str: String representation of the persona
         study_introduction: The participant-facing study introduction. This is
             the researcher's setup - the scenario, task or brief the steps
             refer back to - so without it the steps ask about material the
             participant was never given.
 
     Returns:
-        str: The persona/study preamble, ending in a blank line
+        str: The introduction turn, or "" when there is no introduction
     """
-    preamble = (
-        f"YOUR PERSONA\n"
-        f"You are {persona_str}. You are taking part in a psychology study on "
-        f"cognitive processes, and you answer every step of it as this person.\n"
-    )
-
-    if study_introduction and study_introduction.strip():
-        preamble += (
-            f"\nSTUDY INTRODUCTION\n"
-            f"This is the introduction you were given at the start of the study. "
-            f"Every step refers back to it:\n"
-            f"{study_introduction.strip()}\n"
-        )
-
-    return preamble
-
-
-# The current-step block, identical for the first step and every step after it,
-# so the model is never told twice which step it is on.
-def _get_baseline_current_step_block(
-    col_name: str,
-    instructions: str,
-    has_history: bool = False
-) -> str:
-    """
-    Build the closing block that states the step to complete now.
-
-    Args:
-        col_name: Name of the current column/step
-        instructions: Instructions for this step
-        has_history: Whether earlier steps were replayed above. The first step
-            on a path has no answers to be consistent with, so it is not asked
-            to be.
-
-    Returns:
-        str: The current-step block
-    """
-    consistency = (
-        " and consistently with the answers you have already given"
-        if has_history else ""
-    )
-
+    if not (study_introduction and study_introduction.strip()):
+        return ""
     return (
-        f"\nCURRENT STEP: {str.upper(col_name)}\n"
-        f"The researcher's instructions for this step are:\n"
-        f"{instructions}\n"
-        f"\nComplete this step now, as your persona{consistency}. Carry out the "
-        f"instructions yourself - do not repeat, rephrase or acknowledge them, "
-        f"and do not answer any other step. Respond with ONLY your answer to "
-        f"this step: plain text, one continuous paragraph, no newline "
-        f"characters and no additional text or explanation."
+        f"STUDY INTRODUCTION\n"
+        f"This is the introduction you were given at the start of the study. "
+        f"Every step refers back to it:\n"
+        f"{study_introduction.strip()}"
     )
 
 
-# User prompt for the first step on a persona's path
-# (from utils/simulation.py - process_row_with_chat)
-def get_baseline_first_column_user_prompt(
-    persona_str: str,
-    col_name: str,
-    instructions: str,
-    study_introduction: str = ""
-) -> str:
+def get_persona_block(persona_str: str) -> str:
     """
-    Generate the user prompt for the first step on a persona's path.
+    Build the block that tells the model who it is.
 
-    There is no history yet, so this is the preamble plus the current step.
+    Sent once, at the top of the first step's user turn.
 
     Args:
         persona_str: String representation of the persona
-        col_name: Name of the current column/step
-        instructions: Instructions for this step
-        study_introduction: The participant-facing study introduction
 
     Returns:
-        str: Formatted user prompt for the first step
+        str: The persona block, ending in a blank line
     """
     return (
-        get_baseline_persona_preamble(persona_str, study_introduction)
-        + _get_baseline_current_step_block(col_name, instructions, has_history=False)
+        f"YOUR PERSONA\n"
+        f"You are {persona_str}. You are taking part in a psychology study on "
+        f"cognitive processes, and you answer every step of it as this person.\n\n"
     )
 
 
-# User prompt for every step after the first on a persona's path
-# (from utils/simulation.py - process_row_with_chat)
-def get_baseline_subsequent_column_user_prompt(
-    preamble: str,
-    path_history: list,
-    col_name: str,
-    instructions: str
-) -> str:
+def get_step_turn(col_name: str, instructions: str) -> str:
     """
-    Generate the user prompt for a step that follows other steps.
+    Build the user turn that sets one step.
 
-    Every step the persona has already completed is replayed here - the step
-    title, the researcher's instructions, and the answer this persona gave -
-    so the answer to the current step is conditional on the persona's own run
-    through the study rather than on the current instructions alone.
-
-    Under a branching design a persona travels exactly one root-to-leaf path,
-    so path_history is that persona's own ancestry through the graph: every
-    parent step it passed through, and nothing from the branches it never
-    entered.
+    The answering rules live in PARTICIPANT_SYSTEM_PROMPT, stated once. The
+    turn carries only the step itself, because it stays in the conversation
+    and is resent on every later step of the path.
 
     Args:
-        preamble: The persona/study block from get_baseline_persona_preamble
-        path_history: Steps this persona has already been through, in order.
-            Each entry is a dict with 'label', 'instructions' and 'response'.
         col_name: Name of the current column/step
         instructions: Instructions for this step
 
     Returns:
-        str: Formatted user prompt for a subsequent step
+        str: The step turn
     """
-    return (
-        preamble
-        + get_path_history_block(path_history)
-        + _get_baseline_current_step_block(col_name, instructions, has_history=True)
-    )
-
-
-def get_path_history_block(path_history: list) -> str:
-    """
-    Replay everything this persona has already been through, in order.
-
-    Shared by the step prompt and the scale prompt, so a scale answered part
-    way through a study is conditioned on the same history a step would be -
-    and the answers it gives are carried into the steps that follow it.
-
-    Args:
-        path_history: Steps and scales this persona has already been through.
-            Each entry is a dict with 'label', 'instructions' and 'response'.
-
-    Returns:
-        str: The history block, or an empty string when there is no history.
-    """
-    if not path_history:
-        return ""
-
-    block = (
-        "\nSTEPS YOU HAVE ALREADY COMPLETED\n"
-        "These are the earlier steps of this study, in the order you did them, "
-        "with the answers you gave. They are your own answers - treat them as "
-        "what you think, and build on them:\n"
-    )
-
-    for position, entry in enumerate(path_history, start=1):
-        block += (
-            f"\nStep {position} - {str.upper(entry['label'])}\n"
-            f"Instructions you were given: {entry['instructions']}\n"
-            f"Your answer: {entry['response']}\n"
-        )
-
-    return block
+    return f"CURRENT STEP: {str.upper(col_name)}\n{instructions}"
 
 
 def parse_range(range_str, default=(0.0, 10.0)):
@@ -575,23 +474,7 @@ def format_anchor_points(measure) -> str:
     return lines
 
 
-# System prompt for a measure node - a scale put to the persona during the run.
-# Unlike BASELINE_SYSTEM_PROMPT this asks for one value per item rather than a
-# paragraph of prose, so the two cannot share a system prompt.
-SCALE_SYSTEM_PROMPT = """You are role-playing a single human participant in a psychology study on cognitive processes. You will be given a persona, the study introduction, every step of the study you have already completed together with the answers you gave, and a questionnaire to fill in now.
-
-How to answer:
-- Stay in character as the persona for the whole study. Answer as that person would - with their own views, experience and blind spots - not as a neutral or expert assistant.
-- Your answers are one continuous run through the study, so answer consistently with what you have already said.
-- Answer EVERY item you are given, once each, in the order they are listed.
-- For each item choose exactly one of the response options you are given, and report its number. Never invent a value that is not among the options, and never give a range or a half step.
-- Return the item exactly as it was written to you, alongside the value you chose.
-- Do not explain, justify or comment on your answers, and do not add an overall or average score."""
-
-
-def get_scale_user_prompt(
-    preamble: str,
-    path_history: list,
+def get_scale_turn(
     measure_title: str,
     instructions: str,
     citation: str,
@@ -599,11 +482,9 @@ def get_scale_user_prompt(
     items: list
 ) -> str:
     """
-    Generate the user prompt that puts a scale to a persona.
+    Build the user turn that puts a scale (a measure node) to the persona.
 
     Args:
-        preamble: The persona/study block from get_baseline_persona_preamble
-        path_history: Steps this persona has already been through, in order
         measure_title: The name of the measure being administered
         instructions: How the measure should be applied
         citation: Where the measure comes from, if recorded
@@ -611,9 +492,9 @@ def get_scale_user_prompt(
         items: The questions to answer, as strings
 
     Returns:
-        str: Formatted user prompt for a scale
+        str: The questionnaire turn
     """
-    block = f"\nQUESTIONNAIRE: {str.upper(measure_title)}\n"
+    block = f"QUESTIONNAIRE: {str.upper(measure_title)}\n"
     if instructions:
         block += f"{instructions}\n"
     if citation:
@@ -626,13 +507,17 @@ def get_scale_user_prompt(
     for position, item in enumerate(items, start=1):
         block += f"{position}. {item}\n"
 
+    # The questionnaire rules travel with the questionnaire rather than in
+    # the system prompt, which is resent on every call of every path.
     block += (
-        "\nAnswer every item now, as your persona. For each one give the item "
-        "exactly as written above and the number of the response option you "
-        "chose. Do not add anything else."
+        "\nAnswer every item now, as your persona, once each and in order. For "
+        "each one give the item exactly as written above and the number of the "
+        "one response option you chose - never a value that is not an option, "
+        "a range or a half step. Do not explain your answers or add an overall "
+        "score."
     )
 
-    return preamble + get_path_history_block(path_history) + block
+    return block
 
 
 # User prompt for persona generation (from utils/evaluate.py - generate_persona_from_attributes)
@@ -662,27 +547,49 @@ Respond with ONLY the persona description, no additional text or formatting."""
 
 
 # User prompt for evaluation (from utils/evaluate.py - process_row)
-def get_evaluation_user_prompt(step_label: str, step_instructions: str, step_output: str, step_measures_list: str) -> str:
+def get_evaluation_step_prompt(measures: str, step_label: str, step_instructions: str,
+                               step_measures_list: str) -> str:
     """
-    Generate the user prompt for evaluation.
-    
+    Generate the part of the evaluation request that describes one step.
+
+    It is the same for every persona scored on that step, so it is sent as its
+    own user turn right after EVALUATION_SYSTEM_PROMPT, and the two together
+    are stored as the step's explicit prompt cache. The persona's response
+    follows in a separate turn (get_evaluation_user_prompt).
+
     Args:
+        measures: Formatted measure descriptions, ranges and reference points
         step_label: Title/label of the step being evaluated
         step_instructions: Instructions for the step
-        step_output: The actual response/output for that step
         step_measures_list: Numbered list of measures to evaluate
-    
+
     Returns:
-        str: Formatted user prompt for evaluation
+        str: The step turn
     """
-    return f"""Step Title: {step_label}
+    return f"""# Measures used for evaluation
+{measures}
+
+Step Title: {step_label}
 
 Step Instructions: {step_instructions}
 
-Output/Response: {step_output}
+Measures to use for evaluation:
+{step_measures_list}"""
 
-Measures to use for evaluation: 
-{step_measures_list}
+
+def get_evaluation_user_prompt(step_output: str) -> str:
+    """
+    Generate the turn that carries one persona's response to be scored.
+
+    Follows get_evaluation_step_prompt, which sets out the step and measures.
+
+    Args:
+        step_output: The actual response/output for that step
+
+    Returns:
+        str: Formatted user prompt for evaluation
+    """
+    return f"""Output/Response: {step_output}
 
 Please evaluate this response against the measures defined for this step. Provide scores that accurately reflect the quality of the response relative to the step instructions and measure criteria. Use the full range of scores available - do not default to middle values."""
 
